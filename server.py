@@ -166,6 +166,7 @@ def fail_job(job_id: str, kind: str, message: str) -> None:
 
 
 def run_transcribe(job_id: str) -> None:
+    pipeline.ensure_tools()
     job = update_job(job_id, status="running", error=None, progress=0.02, stage="Getting the video")
     folder = job_dir(job_id)
     source = original_file(folder)
