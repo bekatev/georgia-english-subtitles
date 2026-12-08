@@ -64,7 +64,7 @@ function describeFile(file) {
   if (!file) {
     $("drop-title").textContent = "Drop a file here";
     $("drop-note").textContent = state.hosted
-      ? "or click to choose a short clip, up to about 4 MB"
+      ? "or click to choose a video, up to 500 MB"
       : "or click to choose one from this Mac";
     return;
   }
@@ -122,15 +122,25 @@ function watch(id) {
   const tick = async () => {
     if (!location.hash.endsWith(id)) return;
     try {
-      let job = null;
+      let job = remembered(id);
       try {
-        job = await api(`/api/jobs/${id}`);
+        const remote = await api(`/api/jobs/${id}`);
+        if (!job || !job.more) job = remote;
       } catch (error) {
-        job = remembered(id);
         if (!job) throw error;
       }
+      if (job.blob_url) state.blobUrl = job.blob_url;
       remember(job);
       renderJob(job);
+      if (job.more) {
+        $("work-stage").textContent = "Listening to the next part…";
+        const next = await api(`/api/jobs/${id}/continue`, { method: "POST" });
+        if (next.blob_url) state.blobUrl = next.blob_url;
+        remember(next);
+        renderJob(next);
+        if (next.more) state.pollTimer = setTimeout(tick, 400);
+        return;
+      }
       if (job.status === "queued" || job.status === "running" || job.status === "rendering") {
         state.pollTimer = setTimeout(tick, 700);
       }
@@ -149,6 +159,7 @@ function baking(job) {
 function renderJob(job) {
   showWork();
   state.job = job;
+  if (job.blob_url) state.blobUrl = job.blob_url;
   $("work-title").textContent = job.title || "Untitled video";
   $("work-stage").textContent = job.stage || "";
   setBanner($("work-error"), job.error);
@@ -403,6 +414,23 @@ async function bake() {
     await saveCues();
     $("bake").disabled = true;
     $("bake").textContent = "Baking the video…";
+    if (state.hosted && state.blobUrl && (!state.file || state.file.size > 4.5 * 1024 * 1024)) {
+      const response = await fetch("/api/bake-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ blob_url: state.blobUrl, cues: state.cues }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "The subtitled video could not be created.");
+      const link = document.createElement("a");
+      link.href = data.url;
+      link.download = `${job.title || "video"}.en.mp4`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      updateBake();
+      return;
+    }
     if (state.hosted) {
       if (!state.file) {
         throw new Error("Choose the video file again to bake it. The subtitles can still be downloaded.");
@@ -464,17 +492,28 @@ async function submitForm(event) {
     setBanner($("form-error"), "Add a video file or a link.");
     return;
   }
-  if (state.hosted && state.file && state.file.size > 4.5 * 1024 * 1024) {
-    setBanner($("form-error"), "This live site accepts clips up to about 4 MB.");
+  if (state.hosted && state.file && state.file.size > 500 * 1024 * 1024) {
+    setBanner($("form-error"), "This live site accepts videos up to 500 MB.");
     return;
   }
   const body = new FormData();
-  if (state.file) body.append("file", state.file);
-  else if (url) body.append("url", url);
-  body.append("model", selectedModel());
   const button = $("start");
   button.disabled = true;
+  const previousLabel = button.textContent;
   try {
+    if (state.hosted && state.file) {
+      button.textContent = "Uploading…";
+      const stored = await uploadHostedFile(state.file, (percent) => {
+        button.textContent = `Uploading… ${Math.round(percent)}%`;
+      });
+      state.blobUrl = stored.url;
+      body.append("blob_url", stored.url);
+      body.append("upload_title", state.file.name || "video");
+      body.append("bytes", String(state.file.size));
+    } else if (state.file) body.append("file", state.file);
+    else if (url) body.append("url", url);
+    body.append("model", selectedModel());
+    button.textContent = "Listening…";
     const job = await api("/api/jobs", { method: "POST", body });
     remember(job);
     location.hash = `#/job/${job.id}`;
@@ -482,7 +521,85 @@ async function submitForm(event) {
     setBanner($("form-error"), error.message);
   } finally {
     button.disabled = false;
+    button.textContent = previousLabel;
   }
+}
+
+async function blobError(response) {
+  const data = await response.json().catch(() => ({}));
+  const message = data.error && data.error.message ? data.error.message : data.error;
+  return typeof message === "string" ? message : "The video did not upload.";
+}
+
+async function uploadHostedFile(file, onProgress) {
+  const safeName = (file.name || "video.mp4").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "video.mp4";
+  const token = await api("/api/blob", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pathname: safeName, contentType: file.type || "application/octet-stream" }),
+  });
+  const headers = {
+    authorization: `Bearer ${token.clientToken}`,
+    "x-api-version": "13",
+    "x-vercel-blob-store-id": token.storeId,
+    "x-vercel-blob-access": "public",
+    "x-content-type": file.type || "application/octet-stream",
+  };
+  const pathname = encodeURIComponent(safeName);
+  if (file.size <= 8 * 1024 * 1024) {
+    const response = await fetch(`https://vercel.com/api/blob/?pathname=${pathname}`, {
+      method: "PUT",
+      headers: { ...headers, "x-content-length": String(file.size) },
+      body: file,
+    });
+    if (!response.ok) throw new Error(await blobError(response));
+    if (onProgress) onProgress(100);
+    return response.json();
+  }
+  const createdResponse = await fetch(`https://vercel.com/api/blob/mpu?pathname=${pathname}`, {
+    method: "POST",
+    headers: { ...headers, "x-mpu-action": "create" },
+  });
+  if (!createdResponse.ok) throw new Error(await blobError(createdResponse));
+  const created = await createdResponse.json();
+  const parts = [];
+  const partSize = 8 * 1024 * 1024;
+  let sent = 0;
+  let partNumber = 1;
+  for (let offset = 0; offset < file.size; offset += partSize) {
+    const slice = file.slice(offset, Math.min(file.size, offset + partSize));
+    const partResponse = await fetch(`https://vercel.com/api/blob/mpu?pathname=${pathname}`, {
+      method: "POST",
+      headers: {
+        ...headers,
+        "x-mpu-action": "upload",
+        "x-mpu-key": encodeURIComponent(created.key),
+        "x-mpu-upload-id": created.uploadId,
+        "x-mpu-part-number": String(partNumber),
+        "x-content-length": String(slice.size),
+      },
+      body: slice,
+    });
+    if (!partResponse.ok) throw new Error(await blobError(partResponse));
+    const part = await partResponse.json();
+    parts.push({ etag: part.etag, partNumber });
+    sent += slice.size;
+    if (onProgress) onProgress((sent / file.size) * 100);
+    partNumber += 1;
+  }
+  const doneResponse = await fetch(`https://vercel.com/api/blob/mpu?pathname=${pathname}`, {
+    method: "POST",
+    headers: {
+      ...headers,
+      "x-mpu-action": "complete",
+      "x-mpu-key": encodeURIComponent(created.key),
+      "x-mpu-upload-id": created.uploadId,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(parts),
+  });
+  if (!doneResponse.ok) throw new Error(await blobError(doneResponse));
+  return doneResponse.json();
 }
 
 function route() {
@@ -568,7 +685,7 @@ window.addEventListener("hashchange", route);
 api("/api/health").then((health) => {
   state.hosted = Boolean(health.hosted);
   if (state.hosted) {
-    $("fine").textContent = "Short clips, up to about 4 MB and 3 minutes. The live site uses a smaller speech model than the Mac app, so read the lines before you bake them.";
+    $("fine").textContent = "Videos up to 500 MB and about an hour. The live site uses a smaller speech model than the Mac app, so read the lines before you bake them.";
     if (!state.file) describeFile(null);
   }
   if (!health.ok) setBanner($("form-error"), "ffmpeg is missing, so videos can’t be read yet.");

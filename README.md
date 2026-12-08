@@ -2,7 +2,7 @@
 
 Georgian video in. English subtitles out. The app writes the transcript itself.
 
-The live site is [georgia-english-subtitles.vercel.app](https://georgia-english-subtitles.vercel.app). It takes short clips, up to about 4 MB and 3 minutes, and uses a smaller speech model than the Mac app. Read the lines before you bake them.
+The live site is [georgia-english-subtitles.vercel.app](https://georgia-english-subtitles.vercel.app). It takes videos up to 500 MB and about an hour, and uses a smaller speech model than the Mac app. Read the lines before you bake them. Baking on the live site is for videos up to about 20 minutes; longer ones can still download the subtitle file.
 
 ## On a Mac
 

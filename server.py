@@ -8,6 +8,7 @@ import logging
 import queue
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -20,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
+import blob_store
 import pipeline
 from pipeline import (
     JOBS,
@@ -44,6 +46,7 @@ from pipeline import (
     transcribe_georgian,
     translate_lines,
     translator_cached,
+    transcribe_span,
     write_ass,
 )
 
@@ -74,9 +77,27 @@ def job_dir(job_id: str) -> Path:
 
 def read_job(job_id: str) -> dict:
     path = job_path(job_id)
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="That video is no longer on this Mac.")
-    return json.loads(path.read_text(encoding="utf-8"))
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    if pipeline.is_hosted():
+        remote = blob_store.get_json(f"jobs/{job_id}.json")
+        if remote and remote.get("id") == job_id:
+            write_job(remote)
+            return remote
+    raise HTTPException(status_code=404, detail="That video is no longer available. Add it again.")
+
+
+def persist_job(job_id: str) -> None:
+    try:
+        job = read_job(job_id)
+        if pipeline.is_hosted() and job.get("blob_url"):
+            blob_store.put_bytes(
+                f"jobs/{job_id}.json",
+                json.dumps(job, ensure_ascii=False).encode(),
+                "application/json",
+            )
+    except (OSError, blob_store.BlobStoreError, HTTPException):
+        log.exception("could not store job %s", job_id)
 
 
 def write_job(job: dict) -> None:
@@ -134,7 +155,9 @@ def view(job: dict, *, full: bool = True) -> dict:
         "cues_hash": job.get("cues_hash") or "",
         "burned": fresh,
         "can_preview": bool(media and media.suffix.lower() in PREVIEW_EXTS),
-        "can_retry": job["status"] == "error" and original_file(folder) is not None,
+        "can_retry": job["status"] == "error" and (original_file(folder) is not None or bool(job.get("blob_url"))),
+        "more": job.get("status") == "running" and bool(job.get("blob_url")) and float(job.get("heard") or 0) + 0.25 < float(job.get("duration") or 0),
+        "blob_url": job.get("blob_url") or "",
     }
     if full:
         payload["cues"] = job.get("cues") or []
@@ -162,12 +185,110 @@ def fail_job(job_id: str, kind: str, message: str) -> None:
             )
         else:
             update_job(job_id, status="error", error=message, stage="Stopped", progress=1)
+        persist_job(job_id)
     except HTTPException:
         log.warning("could not record failure for %s", job_id)
 
 
+def cues_from_segments(segments: list[dict]) -> list[dict]:
+    kept = []
+    for segment in segments:
+        text = clean_text(segment.get("text") or "")
+        if not text or repetitive(text) or not speakable(text):
+            continue
+        kept.append({**segment, "text": text})
+    if not kept:
+        return []
+    english = translate_lines([segment["text"] for segment in kept])
+    for segment, line in zip(kept, english):
+        segment["text"] = line
+    return segments_to_cues(kept)
+
+
+def listen_remote(job_id: str) -> None:
+    """Subtitle a stored video without keeping the whole file on the server."""
+    deadline = time.monotonic() + 240
+    pipeline.ensure_tools()
+    job = update_job(job_id, status="running", error=None, stage="Getting the video")
+    folder = job_dir(job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    wav_path = folder / "audio.wav"
+    if not wav_path.exists() or wav_path.stat().st_size < 1000:
+        if job.get("wav_url"):
+            update_job(job_id, stage="Getting the audio")
+            blob_store.get_bytes(job["wav_url"], wav_path)
+        else:
+            source = job["blob_url"]
+            info = probe(source)
+            if not info["has_audio"]:
+                raise PipelineError("This video has no audio track to listen to.")
+            if (info["duration"] or 0) > 60 * 60:
+                raise PipelineError("The live site takes videos up to an hour.")
+            if int(job.get("bytes") or 0) > blob_store.MAX_BYTES:
+                raise PipelineError("The live site accepts videos up to 500 MB.")
+            update_job(job_id, progress=0.08, stage="Preparing the audio")
+            extract_audio(source, wav_path)
+            heard = probe(wav_path)
+            duration = heard["duration"] or info["duration"]
+            if duration < 0.3:
+                raise PipelineError("The audio is too short to subtitle.")
+            if duration > 60 * 60:
+                raise PipelineError("The live site takes videos up to an hour.")
+            wav_url = blob_store.put_bytes(f"jobs/{job_id}/audio.wav", wav_path.read_bytes(), "audio/wav")
+            width, height, rotation = info["width"], info["height"], info["rotation"]
+            update_job(
+                job_id,
+                wav_url=wav_url,
+                duration=round(duration, 3),
+                width=width,
+                height=height,
+                rotation=rotation,
+                progress=0.16,
+            )
+    job = read_job(job_id)
+    duration = float(job.get("duration") or probe(wav_path)["duration"] or 0)
+    if not job.get("duration"):
+        update_job(job_id, duration=round(duration, 3))
+    heard_at = float(job.get("heard") or 0)
+    cues = list(job.get("cues") or [])
+    if time.monotonic() > deadline and heard_at <= 0 and duration > 90:
+        update_job(job_id, status="running", stage="The audio is ready. Listening next.", progress=0.18, heard=0)
+        persist_job(job_id)
+        return
+    while heard_at < duration - 0.2:
+        if time.monotonic() > deadline and heard_at > 0:
+            break
+        end = min(duration, heard_at + 90)
+        update_job(
+            job_id,
+            progress=min(0.9, heard_at / duration if duration else 0.2),
+            stage=f"Listening… {clock(heard_at)} of {clock(duration)}",
+        )
+        result = transcribe_span(wav_path, heard_at, end, lambda _fraction: None)
+        cues.extend(cues_from_segments(result.get("segments") or []))
+        heard_at = end
+        update_job(job_id, heard=round(heard_at, 3), cues=cues)
+    finished = heard_at >= duration - 0.2
+    if finished and not any((cue.get("text") or "").strip() for cue in cues):
+        raise PipelineError("No speech was found. Music or silence does not produce subtitles.")
+    update_job(
+        job_id,
+        status="review" if finished else "running",
+        stage="Review the English lines" if finished else f"Listening… {clock(heard_at)} of {clock(duration)}",
+        progress=1 if finished else min(0.9, heard_at / duration if duration else 0.2),
+        heard=round(heard_at, 3),
+        cues=cues,
+        error=None,
+    )
+    persist_job(job_id)
+
+
 def run_transcribe(job_id: str) -> None:
     pipeline.ensure_tools()
+    job = read_job(job_id)
+    if job.get("blob_url"):
+        listen_remote(job_id)
+        return
     job = update_job(job_id, status="running", error=None, progress=0.02, stage="Getting the video")
     folder = job_dir(job_id)
     source = original_file(folder)
@@ -206,10 +327,8 @@ def run_transcribe(job_id: str) -> None:
     duration = heard["duration"] or info["duration"]
     if duration < 0.3:
         raise PipelineError("The audio is too short to subtitle.")
-    if pipeline.is_hosted() and duration > 180:
-        raise PipelineError("The live site takes clips up to 3 minutes.")
-    if pipeline.is_hosted() and source.stat().st_size > 80 * 1024 * 1024:
-        raise PipelineError("That file is too large for the live site.")
+    if pipeline.is_hosted() and duration > 60 * 60:
+        raise PipelineError("The live site takes videos up to an hour.")
 
     update_job(
         job_id,
@@ -404,11 +523,33 @@ def list_jobs():
     return found[:12]
 
 
+def accepted_blob_url(value: str) -> str:
+    parsed = urlparse(value.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host.endswith(".blob.vercel-storage.com"):
+        raise HTTPException(status_code=400, detail="That upload could not be used. Try the file again.")
+    return value.strip()
+
+
+@app.post("/api/blob")
+async def blob_token(payload: dict):
+    pathname = str(payload.get("pathname") or "video.mp4")
+    pathname = re.sub(r"[^A-Za-z0-9._-]+", "-", pathname).strip("-._") or "video.mp4"
+    content_type = str(payload.get("contentType") or "application/octet-stream")
+    try:
+        return blob_store.client_token(pathname[:120], content_type[:120])
+    except blob_store.BlobStoreError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/jobs")
 async def create_job(
     file: UploadFile | None = File(default=None),
     url: str = Form(default=""),
     model: str = Form(default="accurate"),
+    blob_url: str = Form(default=""),
+    upload_title: str = Form(default=""),
+    bytes: str = Form(default=""),
 ):
     if model == "fast":
         model = "accurate"
@@ -418,8 +559,11 @@ async def create_job(
         raise HTTPException(status_code=400, detail="This disk is too full to take another video.")
 
     url = url.strip()
+    blob_url = blob_url.strip()
     has_file = file is not None and bool(file.filename)
-    if not has_file and not url:
+    if blob_url:
+        blob_url = accepted_blob_url(blob_url)
+    if not has_file and not url and not blob_url:
         raise HTTPException(status_code=400, detail="Add a video file or a link.")
     if url:
         parsed = urlparse(url)
@@ -431,6 +575,19 @@ async def create_job(
     folder.mkdir(parents=True, exist_ok=True)
     title = "Untitled video"
     source_kind = "url"
+    stored_bytes = 0
+    if blob_url:
+        source_kind = "blob"
+        try:
+            stored_bytes = int(bytes or "0")
+        except ValueError:
+            stored_bytes = 0
+        if stored_bytes > blob_store.MAX_BYTES:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise HTTPException(status_code=400, detail="The live site accepts videos up to 500 MB.")
+        title = Path(upload_title or "video").stem.replace("_", " ").strip() or title
+        url = ""
+        has_file = False
     if has_file:
         source_kind = "file"
         suffix = Path(file.filename or "").suffix.lower()
@@ -472,6 +629,10 @@ async def create_job(
         "created": time.time(),
         "source_kind": source_kind,
         "url": url,
+        "blob_url": blob_url,
+        "wav_url": "",
+        "bytes": stored_bytes,
+        "heard": 0,
     }
     write_job(job)
     if pipeline.is_hosted():
@@ -487,6 +648,24 @@ async def create_job(
     return view(job)
 
 
+@app.post("/api/jobs/{job_id}/continue")
+async def continue_job(job_id: str):
+    check_id(job_id)
+    job = read_job(job_id)
+    if job.get("status") in {"review", "done"}:
+        return view(job)
+    if not job.get("blob_url"):
+        raise HTTPException(status_code=400, detail="Add the video again.")
+    try:
+        await asyncio.to_thread(listen_remote, job_id)
+    except PipelineError as exc:
+        fail_job(job_id, "transcribe", str(exc))
+    except Exception:
+        log.exception("continue %s failed", job_id)
+        fail_job(job_id, "transcribe", "Something went wrong while working on this video.")
+    return view(read_job(job_id))
+
+
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str):
     check_id(job_id)
@@ -499,9 +678,18 @@ def retry_job(job_id: str):
     job = read_job(job_id)
     if job["status"] != "error":
         raise HTTPException(status_code=409, detail="This video is already in progress.")
-    if original_file(job_dir(job_id)) is None and job.get("source_kind") != "url":
+    if original_file(job_dir(job_id)) is None and job.get("source_kind") not in {"url", "blob"}:
         raise HTTPException(status_code=400, detail="The video file is missing. Add it again.")
-    job = update_job(job_id, status="queued", stage="Waiting to start", progress=0, error=None, cues=[], burn_hash="")
+    job = update_job(
+        job_id,
+        status="queued",
+        stage="Waiting to start",
+        progress=0,
+        error=None,
+        cues=[],
+        burn_hash="",
+        heard=0,
+    )
     if pipeline.is_hosted():
         try:
             run_transcribe(job_id)
@@ -554,8 +742,8 @@ def _bake_file(source: Path, cues: list[dict], folder: Path) -> Path:
     info = probe(source)
     if not info["has_audio"]:
         raise PipelineError("This video has no audio track to listen to.")
-    if pipeline.is_hosted() and (info["duration"] or 0) > 180:
-        raise PipelineError("The live site takes clips up to 3 minutes.")
+    if pipeline.is_hosted() and (info["duration"] or 0) > 20 * 60:
+        raise PipelineError("This video is too long to bake on the live site. Download the subtitles instead.")
     if info["has_video"]:
         media = source
         width, height, rotation = info["width"], info["height"], info["rotation"]
@@ -575,6 +763,103 @@ def _bake_file(source: Path, cues: list[dict], folder: Path) -> Path:
         on_progress=lambda _fraction: None,
     )
     return dest
+
+
+def stream_bake(source: str, cues: list[dict]) -> str:
+    pipeline.ensure_tools()
+    info = probe(source)
+    if not info["has_video"]:
+        raise PipelineError("This file has no picture to bake. Download the subtitles instead.")
+    if (info["duration"] or 0) > 20 * 60:
+        raise PipelineError("This video is too long to bake on the live site. Download the subtitles instead.")
+    folder = job_dir(uuid.uuid4().hex[:12])
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        width, height, rotation = info["width"], info["height"], info["rotation"]
+        ass_path = folder / "subs.ass"
+        write_ass(cues, ass_path, width, height)
+        fonts = pipeline.subtitle_fonts()
+        font_opt = f":fontsdir={fonts}" if fonts else ""
+        upright = pipeline._upright_filter(rotation)
+        video_filter = ",".join(part for part in (upright, f"ass={ass_path.name}{font_opt}") if part)
+        command = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-noautorotate",
+            "-i",
+            source,
+            "-vf",
+            video_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]
+        process = subprocess.Popen(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        errors: list[bytes] = []
+        drain = threading.Thread(target=lambda: errors.append(process.stderr.read() if process.stderr else b""), daemon=True)
+        drain.start()
+
+        def chunks():
+            assert process.stdout is not None
+            while True:
+                block = process.stdout.read(8 * 1024 * 1024)
+                if not block:
+                    break
+                yield block
+
+        def verify() -> None:
+            code = process.wait()
+            drain.join()
+            if code != 0:
+                detail = errors[0].decode("utf-8", errors="replace") if errors else ""
+                raise PipelineError(pipeline._ffmpeg_message(detail))
+
+        return blob_store.upload_chunks(
+            f"baked/{uuid.uuid4().hex[:12]}.mp4",
+            chunks(),
+            "video/mp4",
+            verify=verify,
+        )
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@app.post("/api/bake-link")
+async def bake_link(payload: dict):
+    blob_url = accepted_blob_url(str(payload.get("blob_url") or ""))
+    incoming = payload.get("cues")
+    if not isinstance(incoming, list):
+        raise HTTPException(status_code=400, detail="Subtitles need to be a list of lines.")
+    cleaned = sanitize_cues(incoming)
+    if not any((cue.get("text") or "").strip() for cue in cleaned):
+        raise HTTPException(status_code=400, detail="Add some subtitle text before baking the video.")
+    try:
+        url = await asyncio.to_thread(stream_bake, blob_url, cleaned)
+    except PipelineError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except blob_store.BlobStoreError as exc:
+        raise HTTPException(status_code=400, detail="The subtitled video could not be stored. Download the subtitles instead.") from exc
+    except Exception:
+        log.exception("bake link failed")
+        raise HTTPException(status_code=500, detail="The subtitled video could not be created.")
+    return {"url": url}
 
 
 @app.post("/api/bake")

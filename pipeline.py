@@ -192,7 +192,7 @@ def _rotation(video: dict | None) -> int:
     return 0
 
 
-def probe(path: Path) -> dict:
+def probe(path: Path | str) -> dict:
     result = _run(
         [
             "ffprobe",
@@ -291,7 +291,7 @@ def ensure_video(source: Path, dest: Path, info: dict) -> None:
         raise PipelineError(_ffmpeg_message(result.stderr))
 
 
-def extract_audio(source: Path, wav_path: Path) -> None:
+def extract_audio(source: Path | str, wav_path: Path) -> None:
     result = _run(
         [
             "ffmpeg",
@@ -851,6 +851,78 @@ def _transcribe_hosted(wav_path: Path, on_progress) -> dict:
                 raise PipelineError("The speech model could not be loaded. Try again in a moment.") from exc
     model = _hosted_model
     samples = _wav_samples(wav_path)
+    duration = len(samples) / 16000
+    try:
+        segments, info = model.transcribe(
+            samples,
+            language="ka",
+            task="transcribe",
+            vad_filter=False,
+            beam_size=1,
+            condition_on_previous_text=False,
+        )
+    except Exception as exc:
+        raise PipelineError("The speech could not be heard. Try a shorter clip.") from exc
+    collected = []
+    for segment in segments:
+        collected.append(
+            {
+                "start": float(segment.start),
+                "end": float(segment.end),
+                "text": segment.text or "",
+                "no_speech_prob": float(segment.no_speech_prob or 0),
+                "avg_logprob": float(segment.avg_logprob or 0),
+                "compression_ratio": float(segment.compression_ratio or 0),
+            }
+        )
+        if duration > 0:
+            on_progress(max(0.0, min(0.99, float(segment.end) / duration)))
+    return {"segments": collected, "language": getattr(info, "language", "ka") or "ka"}
+
+
+def transcribe_span(wav_path: Path, start: float, end: float, on_progress) -> dict:
+    """Listen to one slice of a longer recording. Times stay on the full video."""
+    samples = _wav_samples(wav_path)
+    rate = 16000
+    first = max(0, int(start * rate))
+    last = min(len(samples), int(end * rate))
+    piece = samples[first:last]
+    if len(piece) < rate // 2:
+        return {"segments": []}
+    import numpy as np
+
+    heard = _transcribe_array(np.ascontiguousarray(piece), on_progress)
+    for segment in heard["segments"]:
+        segment["start"] += start
+        segment["end"] += start
+    return heard
+
+
+def _transcribe_array(samples, on_progress) -> dict:
+    global _hosted_model
+    ensure_tools()
+    on_progress(0.02)
+    with _hosted_model_lock:
+        if _hosted_model is None:
+            from faster_whisper import WhisperModel
+
+            cache = DATA / "fw"
+            cache.mkdir(parents=True, exist_ok=True)
+            weights = [path for path in cache.rglob("model.bin") if path.stat().st_size > 100_000_000]
+            if not weights:
+                for stale in cache.rglob("model.bin"):
+                    stale.unlink(missing_ok=True)
+            try:
+                _hosted_model = WhisperModel(
+                    "base",
+                    device="cpu",
+                    compute_type="float32",
+                    cpu_threads=2,
+                    download_root=str(cache),
+                )
+            except Exception as exc:
+                raise PipelineError("The speech model could not be loaded. Try again in a moment.") from exc
+    model = _hosted_model
     duration = len(samples) / 16000
     try:
         segments, info = model.transcribe(
