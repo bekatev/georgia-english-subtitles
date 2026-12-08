@@ -38,6 +38,7 @@ from pipeline import (
     probe,
     repetitive,
     sanitize_cues,
+    speakable,
     safe_slug,
     segments_to_cues,
     transcribe_georgian,
@@ -236,7 +237,7 @@ def run_transcribe(job_id: str) -> None:
     georgian = []
     for segment in result.get("segments") or []:
         text = clean_text(segment.get("text") or "")
-        if not text or repetitive(text):
+        if not text or repetitive(text) or not speakable(text):
             continue
         segment["text"] = text
         georgian.append(segment)

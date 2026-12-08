@@ -380,6 +380,15 @@ def download_url(url: str, job_dir: Path, on_progress) -> tuple[Path, str]:
     return target, title
 
 
+def speakable(text: str) -> bool:
+    """Keep Georgian or Latin letters. Drop symbol noise from a bad listen."""
+    useful = [ch for ch in text if ("\u10a0" <= ch <= "\u10ff") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")]
+    if len(useful) < 3:
+        return False
+    compact = re.sub(r"\s+", "", text)
+    return len(useful) / max(len(compact), 1) >= 0.4
+
+
 def repetitive(text: str) -> bool:
     compact = re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
     if len(compact) < 8:
@@ -826,11 +835,16 @@ def _transcribe_hosted(wav_path: Path, on_progress) -> dict:
 
             cache = DATA / "fw"
             cache.mkdir(parents=True, exist_ok=True)
+            weights = [path for path in cache.rglob("model.bin") if path.stat().st_size > 100_000_000]
+            if not weights:
+                for stale in cache.rglob("model.bin"):
+                    stale.unlink(missing_ok=True)
             try:
                 _hosted_model = WhisperModel(
                     "base",
                     device="cpu",
-                    compute_type="int8",
+                    compute_type="float32",
+                    cpu_threads=2,
                     download_root=str(cache),
                 )
             except Exception as exc:
