@@ -9,6 +9,8 @@ const state = {
   saveTimer: 0,
   pollTimer: 0,
   saving: null,
+  hosted: false,
+  objectUrl: "",
 };
 
 function clock(seconds) {
@@ -61,7 +63,9 @@ function selectedModel() {
 function describeFile(file) {
   if (!file) {
     $("drop-title").textContent = "Drop a file here";
-    $("drop-note").textContent = "or click to choose one from this Mac";
+    $("drop-note").textContent = state.hosted
+      ? "or click to choose a short clip, up to about 4 MB"
+      : "or click to choose one from this Mac";
     return;
   }
   const mb = file.size / (1024 * 1024);
@@ -118,7 +122,14 @@ function watch(id) {
   const tick = async () => {
     if (!location.hash.endsWith(id)) return;
     try {
-      const job = await api(`/api/jobs/${id}`);
+      let job = null;
+      try {
+        job = await api(`/api/jobs/${id}`);
+      } catch (error) {
+        job = remembered(id);
+        if (!job) throw error;
+      }
+      remember(job);
       renderJob(job);
       if (job.status === "queued" || job.status === "running" || job.status === "rendering") {
         state.pollTimer = setTimeout(tick, 700);
@@ -174,10 +185,36 @@ function renderJob(job) {
   updateBake();
 }
 
+function remember(job) {
+  if (!job || !job.id) return;
+  try {
+    sessionStorage.setItem(`ges:${job.id}`, JSON.stringify(job));
+  } catch {
+    /* the tab can still show the lines it already has */
+  }
+}
+
+function remembered(id) {
+  try {
+    const raw = sessionStorage.getItem(`ges:${id}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 function attachPlayer(job) {
   const video = $("player");
   const note = $("no-preview");
   $("caption").replaceChildren();
+  const previewable = state.file && /\.(mp4|m4v|mov|webm)$/i.test(state.file.name);
+  if (state.hosted && previewable) {
+    video.hidden = false;
+    note.hidden = true;
+    if (!state.objectUrl) state.objectUrl = URL.createObjectURL(state.file);
+    if (video.src !== state.objectUrl) video.src = state.objectUrl;
+    return;
+  }
   if (job.can_preview) {
     video.hidden = false;
     note.hidden = true;
@@ -285,14 +322,24 @@ async function saveCues() {
     body: JSON.stringify({ cues: payload }),
   });
   state.saving = run;
-  const job = await run;
-  if (state.saving !== run) return;
-  state.job.cues_hash = job.cues_hash;
-  state.job.burned = job.burned;
-  state.job.status = job.status;
-  state.dirty = false;
-  $("save-state").textContent = "Edits saved on this Mac";
-  updateBake();
+  try {
+    const job = await run;
+    if (state.saving !== run) return;
+    state.job.cues_hash = job.cues_hash;
+    state.job.burned = job.burned;
+    state.job.status = job.status;
+    state.dirty = false;
+    $("save-state").textContent = state.hosted ? "Edits saved" : "Edits saved on this Mac";
+    remember({ ...state.job, cues: payload });
+    updateBake();
+  } catch (error) {
+    if (!state.hosted) throw error;
+    if (state.saving !== run) return;
+    state.dirty = false;
+    $("save-state").textContent = "Edits kept in this tab";
+    remember({ ...state.job, cues: payload });
+    updateBake();
+  }
 }
 
 function updateBake() {
@@ -313,10 +360,41 @@ function updateBake() {
   });
 }
 
+function srtStamp(seconds) {
+  const ms = Math.max(0, Math.round((seconds || 0) * 1000));
+  const hours = Math.floor(ms / 3600000);
+  const minutes = Math.floor((ms % 3600000) / 60000);
+  const secs = Math.floor((ms % 60000) / 1000);
+  const milli = ms % 1000;
+  const pad = (value, width = 2) => String(value).padStart(width, "0");
+  return `${pad(hours)}:${pad(minutes)}:${pad(secs)},${pad(milli, 3)}`;
+}
+
+function cuesToSrt(cues) {
+  const blocks = [];
+  let number = 1;
+  for (const cue of cues) {
+    const text = (cue.text || "").trim();
+    if (!text) continue;
+    blocks.push(`${number}\n${srtStamp(cue.start)} --> ${srtStamp(cue.end)}\n${text}\n`);
+    number += 1;
+  }
+  return blocks.join("\n");
+}
+
+function downloadBlob(filename, blob) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 async function bake() {
   const job = state.job;
   if (!job) return;
-  if (job.burned && !state.dirty) {
+  if (!state.hosted && job.burned && !state.dirty) {
     window.location.href = `/api/jobs/${job.id}/video.mp4`;
     return;
   }
@@ -324,6 +402,23 @@ async function bake() {
   try {
     await saveCues();
     $("bake").disabled = true;
+    $("bake").textContent = "Baking the video…";
+    if (state.hosted) {
+      if (!state.file) {
+        throw new Error("Choose the video file again to bake it. The subtitles can still be downloaded.");
+      }
+      const body = new FormData();
+      body.append("file", state.file);
+      body.append("cues", JSON.stringify(state.cues));
+      const response = await fetch("/api/bake", { method: "POST", body });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || "The subtitled video could not be created.");
+      }
+      downloadBlob(`${job.title || "video"}.en.mp4`, await response.blob());
+      updateBake();
+      return;
+    }
     await api(`/api/jobs/${job.id}/render`, { method: "POST" });
     watch(job.id);
   } catch (error) {
@@ -369,6 +464,10 @@ async function submitForm(event) {
     setBanner($("form-error"), "Add a video file or a link.");
     return;
   }
+  if (state.hosted && state.file && state.file.size > 4.5 * 1024 * 1024) {
+    setBanner($("form-error"), "This live site accepts clips up to about 4 MB.");
+    return;
+  }
   const body = new FormData();
   if (state.file) body.append("file", state.file);
   else if (url) body.append("url", url);
@@ -377,6 +476,7 @@ async function submitForm(event) {
   button.disabled = true;
   try {
     const job = await api("/api/jobs", { method: "POST", body });
+    remember(job);
     location.hash = `#/job/${job.id}`;
   } catch (error) {
     setBanner($("form-error"), error.message);
@@ -431,6 +531,12 @@ $("srt").addEventListener("click", async (event) => {
   try {
     clearTimeout(state.saveTimer);
     await saveCues();
+    if (state.hosted) {
+      const body = cuesToSrt(state.cues);
+      if (!body.trim()) throw new Error("There are no subtitle lines yet.");
+      downloadBlob(`${state.job.title || "video"}.en.srt`, new Blob([body], { type: "application/x-subrip" }));
+      return;
+    }
     window.location.href = `/api/jobs/${state.job.id}/subtitles.srt`;
   } catch (error) {
     setBanner($("work-error"), error.message);
@@ -460,6 +566,11 @@ document.addEventListener("keydown", (event) => {
 
 window.addEventListener("hashchange", route);
 api("/api/health").then((health) => {
+  state.hosted = Boolean(health.hosted);
+  if (state.hosted) {
+    $("fine").textContent = "Short clips, up to about 4 MB and 3 minutes. The live site uses a smaller speech model than the Mac app, so read the lines before you bake them.";
+    if (!state.file) describeFile(null);
+  }
   if (!health.ok) setBanner($("form-error"), "ffmpeg is missing, so videos can’t be read yet.");
 }).catch(() => {});
 route();

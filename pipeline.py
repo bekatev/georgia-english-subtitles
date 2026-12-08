@@ -15,8 +15,13 @@ import subprocess
 import threading
 from pathlib import Path
 
+def is_hosted() -> bool:
+    """The public site. It cannot run the Mac speech models."""
+    return os.environ.get("VERCEL") == "1" or os.environ.get("HOSTED") == "1"
+
+
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
+DATA = Path("/tmp/georgia-english-subtitles") if is_hosted() else ROOT / "data"
 JOBS = DATA / "jobs"
 HF_HOME = DATA / "hf"
 
@@ -59,11 +64,51 @@ def _repo_cached(repo: str, names: tuple[str, ...]) -> bool:
 
 
 def model_cached(model_key: str) -> bool:
+    if is_hosted():
+        root = DATA / "fw"
+        return root.exists() and any(root.rglob("model.bin"))
     return _repo_cached(MODELS[model_key], ("weights.safetensors", "weights.npz"))
 
 
 def translator_cached() -> bool:
+    if is_hosted():
+        return True
     return _repo_cached(TRANSLATOR, ("model.safetensors", "pytorch_model.bin"))
+
+
+def ensure_tools() -> None:
+    """Put a bundled ffmpeg on PATH when the host does not have one."""
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return
+    if not is_hosted():
+        return
+    import static_ffmpeg
+
+    cache = DATA / "ffmpeg"
+    cache.mkdir(parents=True, exist_ok=True)
+    static_ffmpeg.add_paths(download_dir=str(cache))
+
+
+def subtitle_fonts() -> Path | None:
+    if FONTS_DIR.exists():
+        return FONTS_DIR
+    if not is_hosted():
+        return None
+    folder = DATA / "fonts"
+    font = folder / "NotoSans-Regular.ttf"
+    if font.exists() and font.stat().st_size > 1000:
+        return folder
+    folder.mkdir(parents=True, exist_ok=True)
+    url = "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf"
+    try:
+        import urllib.request
+
+        urllib.request.urlretrieve(url, font)
+    except Exception:
+        return None
+    if font.exists() and font.stat().st_size > 1000:
+        return folder
+    return None
 
 
 def cues_hash(cues: list[dict]) -> str:
@@ -537,6 +582,7 @@ def write_ass(cues: list[dict], path: Path, width: int, height: int) -> None:
     outline = max(2, round(font_size / 16))
     margin_v = max(36, round(height * 0.07))
     margin_lr = max(40, round(width * 0.07))
+    font_name = "Arial" if subtitle_fonts() == FONTS_DIR else "Noto Sans"
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {width}
@@ -546,7 +592,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,{outline},0,2,{margin_lr},{margin_lr},{margin_v},1
+Style: Default,{font_name},{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,{outline},0,2,{margin_lr},{margin_lr},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -594,7 +640,8 @@ def burn_subtitles(
     if partial.exists():
         partial.unlink()
     upright = _upright_filter(rotation)
-    fonts = f":fontsdir={FONTS_DIR}" if FONTS_DIR.exists() else ""
+    fonts_dir = subtitle_fonts()
+    fonts = f":fontsdir={fonts_dir}" if fonts_dir else ""
     video_filter = ",".join(part for part in (upright, f"ass={ass_path.name}{fonts}") if part)
 
     def command(video_args: list[str], audio_args: list[str]) -> list[str]:
@@ -717,7 +764,116 @@ def _release_speech_model(transcriber) -> None:
         pass
 
 
+_hosted_model = None
+_hosted_model_lock = threading.Lock()
+
+
+def _wav_samples(wav_path: Path):
+    """16 kHz mono PCM, which is what extract_audio writes."""
+    import numpy as np
+    import wave
+
+    with wave.open(str(wav_path), "rb") as handle:
+        channels = handle.getnchannels()
+        rate = handle.getframerate()
+        width = handle.getsampwidth()
+        frames = handle.readframes(handle.getnframes())
+    if width != 2 or rate != 16000:
+        raise PipelineError("The audio could not be prepared for listening.")
+    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    return np.ascontiguousarray(audio)
+
+
+def _transcribe_hosted(wav_path: Path, on_progress) -> dict:
+    """Smaller speech model for the public site. Georgian audio, Georgian text."""
+    global _hosted_model
+    ensure_tools()
+    on_progress(0.02)
+    with _hosted_model_lock:
+        if _hosted_model is None:
+            from faster_whisper import WhisperModel
+
+            cache = DATA / "fw"
+            cache.mkdir(parents=True, exist_ok=True)
+            try:
+                _hosted_model = WhisperModel(
+                    "base",
+                    device="cpu",
+                    compute_type="int8",
+                    download_root=str(cache),
+                )
+            except Exception as exc:
+                raise PipelineError("The speech model could not be loaded. Try again in a moment.") from exc
+    model = _hosted_model
+    samples = _wav_samples(wav_path)
+    duration = len(samples) / 16000
+    try:
+        segments, info = model.transcribe(
+            samples,
+            language="ka",
+            task="transcribe",
+            vad_filter=True,
+            beam_size=1,
+            condition_on_previous_text=False,
+        )
+    except Exception as exc:
+        raise PipelineError("The speech could not be heard. Try a shorter clip.") from exc
+    collected = []
+    for segment in segments:
+        collected.append(
+            {
+                "start": float(segment.start),
+                "end": float(segment.end),
+                "text": segment.text or "",
+                "no_speech_prob": float(segment.no_speech_prob or 0),
+                "avg_logprob": float(segment.avg_logprob or 0),
+                "compression_ratio": float(segment.compression_ratio or 0),
+            }
+        )
+        if duration > 0:
+            on_progress(max(0.0, min(0.99, float(segment.end) / duration)))
+    return {"segments": collected, "language": getattr(info, "language", "ka") or "ka"}
+
+
+def _translate_hosted(lines: list[str], on_progress=None) -> list[str]:
+    from deep_translator import GoogleTranslator, MyMemoryTranslator
+
+    result = [""] * len(lines)
+    pending = [(index, line.strip()) for index, line in enumerate(lines) if line and line.strip()]
+    if not pending:
+        return result
+    google = GoogleTranslator(source="ka", target="en")
+    texts = [line for _, line in pending]
+    translated: list[str] | None = None
+    try:
+        batch = google.translate_batch(texts)
+        if isinstance(batch, list) and len(batch) == len(texts):
+            translated = [str(item or "").strip() for item in batch]
+    except Exception:
+        translated = None
+    if translated is None:
+        memory = MyMemoryTranslator(source="ka-GE", target="en-GB")
+        translated = []
+        for text in texts:
+            try:
+                translated.append((google.translate(text) or "").strip())
+            except Exception:
+                try:
+                    translated.append((memory.translate(text) or "").strip())
+                except Exception as exc:
+                    raise PipelineError("The translation service did not answer. Try again in a moment.") from exc
+    for (index, _), text in zip(pending, translated):
+        result[index] = re.sub(r"^\s*[-–—]\s*", "", text).strip()
+    if on_progress:
+        on_progress(1.0)
+    return result
+
+
 def transcribe_georgian(wav_path: Path, model_key: str, on_progress) -> dict:
+    if is_hosted():
+        return _transcribe_hosted(wav_path, on_progress)
     if model_key not in MODELS:
         raise PipelineError("The speech model is not available.")
     free = shutil.disk_usage(DATA).free
@@ -758,6 +914,8 @@ def translate_lines(lines: list[str], on_progress=None) -> list[str]:
     global _translator
     if not lines:
         return []
+    if is_hosted():
+        return _translate_hosted(lines, on_progress)
     free = shutil.disk_usage(DATA).free
     if not translator_cached() and free < 4 * 1024**3:
         raise PipelineError("The translation model needs about 4 GB free the first time it is downloaded.")

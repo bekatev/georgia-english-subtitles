@@ -1,10 +1,10 @@
-# Targmani
+# Georgia English Subtitles
 
 Georgian video in. English subtitles out. The app writes the transcript itself.
 
-Drop in a video or paste a link. Targmani listens to the Georgian speech, translates it to English, and lets you fix any line before the subtitles are burned into the picture. Video and speech stay on your Mac.
+The live site is [georgia-english-subtitles.vercel.app](https://georgia-english-subtitles.vercel.app). It takes short clips, up to about 4 MB and 3 minutes, and uses a smaller speech model than the Mac app. Read the lines before you bake them.
 
-## Run it
+## On a Mac
 
 You need an Apple Silicon Mac, Python 3.12, and [ffmpeg](https://ffmpeg.org/).
 
@@ -14,7 +14,7 @@ You need an Apple Silicon Mac, Python 3.12, and [ffmpeg](https://ffmpeg.org/).
 
 Then open http://127.0.0.1:8765.
 
-The first video downloads the speech and translation models (about 6 GB) into `data/`. Later videos start straight away.
+The first video downloads the speech and translation models (about 6 GB) into `data/`. Later videos start straight away. Video and speech stay on your Mac.
 
 ## What you get
 

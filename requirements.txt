@@ -2,8 +2,6 @@ fastapi
 uvicorn
 python-multipart
 yt-dlp
-mlx-whisper
-huggingface_hub
-transformers
-sentencepiece
-torch
+faster-whisper
+deep-translator
+static-ffmpeg

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -17,6 +18,7 @@ from urllib.parse import quote, urlparse
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 import pipeline
 from pipeline import (
@@ -202,6 +204,10 @@ def run_transcribe(job_id: str) -> None:
     duration = heard["duration"] or info["duration"]
     if duration < 0.3:
         raise PipelineError("The audio is too short to subtitle.")
+    if pipeline.is_hosted() and duration > 180:
+        raise PipelineError("The live site takes clips up to 3 minutes.")
+    if pipeline.is_hosted() and source.stat().st_size > 80 * 1024 * 1024:
+        raise PipelineError("That file is too large for the live site.")
 
     update_job(
         job_id,
@@ -348,9 +354,10 @@ def recover() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    pipeline.ensure_tools()
     JOBS.mkdir(parents=True, exist_ok=True)
     recover()
-    thread = threading.Thread(target=worker, name="targmani-worker", daemon=True)
+    thread = threading.Thread(target=worker, name="subtitles-worker", daemon=True)
     thread.start()
     yield
 
@@ -373,9 +380,11 @@ async def unexpected(request, exc: Exception):
 
 @app.get("/api/health")
 def health():
+    pipeline.ensure_tools()
     return {
         "ok": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
         "ffmpeg": bool(shutil.which("ffmpeg")),
+        "hosted": pipeline.is_hosted(),
     }
 
 
@@ -403,7 +412,7 @@ async def create_job(
         model = "accurate"
     if model not in pipeline.MODELS:
         raise HTTPException(status_code=400, detail="That speech model is not available.")
-    if shutil.disk_usage(ROOT).free < 2 * 1024**3:
+    if not pipeline.is_hosted() and shutil.disk_usage(ROOT).free < 2 * 1024**3:
         raise HTTPException(status_code=400, detail="This disk is too full to take another video.")
 
     url = url.strip()
@@ -428,8 +437,16 @@ async def create_job(
             raise HTTPException(status_code=400, detail="Use a video or audio file.")
         title = Path(file.filename).stem.replace("_", " ").strip() or title
         target = folder / f"source{suffix}"
+        size = 0
         with target.open("wb") as handle:
             while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if pipeline.is_hosted() and size > 4_500_000:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    raise HTTPException(
+                        status_code=400,
+                        detail="The live site accepts clips up to about 4 MB.",
+                    )
                 handle.write(chunk)
         await file.close()
         url = ""
@@ -455,6 +472,15 @@ async def create_job(
         "url": url,
     }
     write_job(job)
+    if pipeline.is_hosted():
+        try:
+            await asyncio.to_thread(run_transcribe, job_id)
+        except PipelineError as exc:
+            fail_job(job_id, "transcribe", str(exc))
+        except Exception:
+            log.exception("hosted job %s failed", job_id)
+            fail_job(job_id, "transcribe", "Something went wrong while working on this video.")
+        return view(read_job(job_id))
     enqueue(job_id, "transcribe")
     return view(job)
 
@@ -474,6 +500,15 @@ def retry_job(job_id: str):
     if original_file(job_dir(job_id)) is None and job.get("source_kind") != "url":
         raise HTTPException(status_code=400, detail="The video file is missing. Add it again.")
     job = update_job(job_id, status="queued", stage="Waiting to start", progress=0, error=None, cues=[], burn_hash="")
+    if pipeline.is_hosted():
+        try:
+            run_transcribe(job_id)
+        except PipelineError as exc:
+            fail_job(job_id, "transcribe", str(exc))
+        except Exception:
+            log.exception("hosted retry %s failed", job_id)
+            fail_job(job_id, "transcribe", "Something went wrong while working on this video.")
+        return view(read_job(job_id))
     enqueue(job_id, "transcribe")
     return view(job)
 
@@ -511,6 +546,87 @@ def render_job(job_id: str):
     job = update_job(job_id, status="queued", stage="Waiting to bake the video", progress=0, error=None)
     enqueue(job_id, "render")
     return view(job)
+
+
+def _bake_file(source: Path, cues: list[dict], folder: Path) -> Path:
+    info = probe(source)
+    if not info["has_audio"]:
+        raise PipelineError("This video has no audio track to listen to.")
+    if pipeline.is_hosted() and (info["duration"] or 0) > 180:
+        raise PipelineError("The live site takes clips up to 3 minutes.")
+    if info["has_video"]:
+        media = source
+        width, height, rotation = info["width"], info["height"], info["rotation"]
+    else:
+        media = folder / "video.mp4"
+        ensure_video(source, media, info)
+        width, height, rotation = 1280, 720, 0
+    ass_path = folder / "subs.ass"
+    write_ass(cues, ass_path, width, height)
+    dest = folder / "burned.mp4"
+    burn_subtitles(
+        media,
+        ass_path,
+        dest,
+        duration=info["duration"] or 1,
+        rotation=rotation,
+        on_progress=lambda _fraction: None,
+    )
+    return dest
+
+
+@app.post("/api/bake")
+async def bake_upload(
+    file: UploadFile = File(...),
+    cues: str = Form(default=""),
+):
+    pipeline.ensure_tools()
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in VIDEO_EXTS | AUDIO_EXTS:
+        raise HTTPException(status_code=400, detail="Use a video or audio file.")
+    try:
+        incoming = json.loads(cues) if cues else []
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="The subtitle lines could not be read.")
+    if not isinstance(incoming, list):
+        raise HTTPException(status_code=400, detail="Subtitles need to be a list of lines.")
+    cleaned = sanitize_cues(incoming)
+    if not any((cue.get("text") or "").strip() for cue in cleaned):
+        raise HTTPException(status_code=400, detail="Add some subtitle text before baking the video.")
+
+    folder = job_dir(uuid.uuid4().hex[:12])
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def cleanup() -> None:
+        shutil.rmtree(folder, ignore_errors=True)
+
+    target = folder / f"source{suffix}"
+    size = 0
+    try:
+        with target.open("wb") as handle:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if pipeline.is_hosted() and size > 4_500_000:
+                    raise HTTPException(status_code=400, detail="The live site accepts clips up to about 4 MB.")
+                handle.write(chunk)
+        dest = await asyncio.to_thread(_bake_file, target, cleaned, folder)
+    except HTTPException:
+        cleanup()
+        raise
+    except PipelineError as exc:
+        cleanup()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        log.exception("bake failed")
+        cleanup()
+        raise HTTPException(status_code=500, detail="The subtitled video could not be created.")
+    filename = safe_slug(Path(file.filename or "video").stem) + ".en.mp4"
+    return FileResponse(
+        dest,
+        media_type="video/mp4",
+        filename=filename,
+        background=BackgroundTask(cleanup),
+    )
 
 
 @app.get("/api/jobs/{job_id}/media")
