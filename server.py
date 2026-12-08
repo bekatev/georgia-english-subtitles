@@ -190,7 +190,7 @@ def fail_job(job_id: str, kind: str, message: str) -> None:
         log.warning("could not record failure for %s", job_id)
 
 
-def cues_from_segments(segments: list[dict]) -> list[dict]:
+def cues_from_segments(segments: list[dict], line_width: int = 32) -> list[dict]:
     kept = []
     for segment in segments:
         text = clean_text(segment.get("text") or "")
@@ -202,7 +202,7 @@ def cues_from_segments(segments: list[dict]) -> list[dict]:
     english = translate_lines([segment["text"] for segment in kept])
     for segment, line in zip(kept, english):
         segment["text"] = line
-    return segments_to_cues(kept)
+    return segments_to_cues(kept, line_width)
 
 
 def listen_remote(job_id: str) -> None:
@@ -265,7 +265,9 @@ def listen_remote(job_id: str) -> None:
             stage=f"Listening… {clock(heard_at)} of {clock(duration)}",
         )
         result = transcribe_span(wav_path, heard_at, end, lambda _fraction: None)
-        cues.extend(cues_from_segments(result.get("segments") or []))
+        frame = read_job(job_id)
+        line_width = pipeline.caption_style(int(frame.get("width") or 1280), int(frame.get("height") or 720))[3]
+        cues.extend(cues_from_segments(result.get("segments") or [], line_width))
         heard_at = end
         update_job(job_id, heard=round(heard_at, 3), cues=cues)
     finished = heard_at >= duration - 0.2
@@ -383,7 +385,8 @@ def run_transcribe(job_id: str) -> None:
     english = translate_lines([(segment.get("text") or "") for segment in georgian], on_english)
     for segment, line in zip(georgian, english):
         segment["text"] = line
-    cues = segments_to_cues(georgian)
+    line_width = pipeline.caption_style(width or 1280, height or 720)[3]
+    cues = segments_to_cues(georgian, line_width)
     if not any(cue["text"].strip() for cue in cues):
         raise PipelineError("No speech was found. Music or silence does not produce subtitles.")
     update_job(

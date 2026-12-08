@@ -406,7 +406,36 @@ def clean_text(text: str) -> str:
     return text
 
 
-def wrap_two_lines(text: str, width: int = 42) -> str:
+def caption_style(width: int, height: int) -> tuple[int, int, int, int]:
+    """YouTube-sized captions: a small plain sans that stays inside the frame."""
+    width = width or 1280
+    height = height or 720
+    font_size = max(14, min(28, round(min(width, height) / 34)))
+    margin_lr = max(18, round(width * 0.08))
+    margin_v = max(16, round(height * 0.06))
+    usable = max(80, width - 2 * margin_lr)
+    chars = min(34, max(14, int(usable / (font_size * 0.58))))
+    return font_size, margin_lr, margin_v, chars
+
+
+def tidy_english(text: str) -> str:
+    """Keep the wording, and make the line read as a normal English sentence."""
+    text = re.sub(r"^\s*[-–—]\s*", "", text or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    text = re.sub(r"\bi\b", "I", text)
+    for name in ("Georgian", "Georgia", "Tbilisi", "Batumi"):
+        text = re.sub(rf"\b{name}\b", name, text, flags=re.IGNORECASE)
+    if not text:
+        return ""
+    if re.search(r"[\u10a0-\u10ff]", text) and not re.search(r"[A-Za-z]", text):
+        return text
+    if text[0].isalpha():
+        text = text[0].upper() + text[1:]
+    return text
+
+
+def wrap_two_lines(text: str, width: int = 32) -> str:
     words = text.split()
     if not words:
         return ""
@@ -422,19 +451,20 @@ def wrap_two_lines(text: str, width: int = 42) -> str:
                 best = (score, left, right)
     if best:
         return f"{best[1]}\n{best[2]}"
-    # Fall back to a hard wrap and keep the overflow on the second line.
-    line: list[str] = []
     lines: list[str] = []
+    current: list[str] = []
     for word in words:
-        trial = " ".join(line + [word])
-        if line and len(trial) > width and len(lines) < 1:
-            lines.append(" ".join(line))
-            line = [word]
+        trial = " ".join(current + [word]) if current else word
+        if current and len(trial) > width:
+            lines.append(" ".join(current))
+            if len(lines) == 2:
+                return "\n".join(lines)
+            current = [word]
         else:
-            line.append(word)
-    if line:
-        lines.append(" ".join(line))
-    return "\n".join(lines[:2]) if len(lines) <= 2 else "\n".join(lines[:2])
+            current = [word] if len(word) > width and not current else current + [word]
+    if current and len(lines) < 2:
+        lines.append(" ".join(current))
+    return "\n".join(lines[:2])
 
 
 def _line_count(words: list[str], width: int) -> int:
@@ -450,7 +480,7 @@ def _line_count(words: list[str], width: int) -> int:
     return lines
 
 
-def split_for_subs(text: str, width: int = 42) -> list[str]:
+def split_for_subs(text: str, width: int = 32) -> list[str]:
     """Pack words into cues that fit on two subtitle lines."""
     words = clean_text(text).split()
     if not words:
@@ -469,7 +499,7 @@ def split_for_subs(text: str, width: int = 42) -> list[str]:
     return chunks
 
 
-def segments_to_cues(segments: list[dict]) -> list[dict]:
+def segments_to_cues(segments: list[dict], line_width: int = 32) -> list[dict]:
     cues: list[dict] = []
     for segment in segments:
         text = clean_text(segment.get("text") or "")
@@ -485,7 +515,7 @@ def segments_to_cues(segments: list[dict]) -> list[dict]:
         end = float(segment.get("end") or 0)
         if end <= start:
             end = start + max(1.2, min(4.0, len(text) / 14))
-        parts = split_for_subs(text)
+        parts = split_for_subs(text, line_width)
         if not parts:
             continue
         weights = [max(len(part), 1) for part in parts]
@@ -498,7 +528,7 @@ def segments_to_cues(segments: list[dict]) -> list[dict]:
                 {
                     "start": round(cursor, 3),
                     "end": round(piece_end, 3),
-                    "text": wrap_two_lines(part),
+                    "text": wrap_two_lines(part, line_width),
                 }
             )
             cursor = piece_end
@@ -615,11 +645,9 @@ def cues_to_srt(cues: list[dict]) -> str:
 def write_ass(cues: list[dict], path: Path, width: int, height: int) -> None:
     width = width or 1280
     height = height or 720
-    short_side = min(width, height)
-    font_size = max(28, round(short_side / 16))
-    outline = max(2, round(font_size / 16))
-    margin_v = max(36, round(height * 0.07))
-    margin_lr = max(40, round(width * 0.07))
+    font_size, margin_lr, margin_v, _chars = caption_style(width, height)
+    outline = 1
+    shadow = 1
     font_name = "Arial" if subtitle_fonts() == FONTS_DIR else "Noto Sans"
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -630,15 +658,15 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,{outline},0,2,{margin_lr},{margin_lr},{margin_v},1
+Style: Default,{font_name},{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_lr},{margin_lr},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
     for cue in export_cues(cues):
-        text = cue["text"].replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
-        text = text.replace("\n", "\\N")
+        text = re.sub(r"\s*\n\s*", " ", cue["text"]).strip()
+        text = text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
         lines.append(
             f"Dialogue: 0,{_fmt_ass(cue['start'])},{_fmt_ass(cue['end'])},Default,,0,0,0,,{text}\n"
         )
@@ -860,6 +888,7 @@ def _transcribe_hosted(wav_path: Path, on_progress) -> dict:
             vad_filter=False,
             beam_size=1,
             condition_on_previous_text=False,
+            initial_prompt="ქართული საუბარი.",
         )
     except Exception as exc:
         raise PipelineError("The speech could not be heard. Try a shorter clip.") from exc
@@ -932,6 +961,7 @@ def _transcribe_array(samples, on_progress) -> dict:
             vad_filter=False,
             beam_size=1,
             condition_on_previous_text=False,
+            initial_prompt="ქართული საუბარი.",
         )
     except Exception as exc:
         raise PipelineError("The speech could not be heard. Try a shorter clip.") from exc
@@ -980,7 +1010,7 @@ def _translate_hosted(lines: list[str], on_progress=None) -> list[str]:
                 except Exception as exc:
                     raise PipelineError("The translation service did not answer. Try again in a moment.") from exc
     for (index, _), text in zip(pending, translated):
-        result[index] = re.sub(r"^\s*[-–—]\s*", "", text).strip()
+        result[index] = tidy_english(text)
     if on_progress:
         on_progress(1.0)
     return result
@@ -1015,7 +1045,8 @@ def transcribe_georgian(wav_path: Path, model_key: str, on_progress) -> dict:
                 verbose=False,
                 word_timestamps=False,
                 condition_on_previous_text=False,
-                temperature=(0.0, 0.2, 0.4),
+                initial_prompt="ქართული საუბარი.",
+                temperature=(0.0,),
                 fp16=True,
             )
         finally:
@@ -1057,12 +1088,14 @@ def translate_lines(lines: list[str], on_progress=None) -> list[str]:
             generated = model.generate(
                 **encoded,
                 forced_bos_token_id=english_id,
+                num_beams=5,
+                length_penalty=1.0,
                 max_length=220,
+                early_stopping=True,
             )
         decoded = tokenizer.batch_decode(generated, skip_special_tokens=True)
         for text in decoded:
-            text = re.sub(r"^\s*[-–—]\s*", "", text).strip()
-            translated.append(text)
+            translated.append(tidy_english(text))
         if on_progress:
             on_progress(min(1.0, (start + len(chunk)) / total))
     if len(translated) != len(lines):

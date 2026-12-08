@@ -385,26 +385,34 @@ video {
 
 .caption {
   position: absolute;
-  left: 7%;
-  right: 7%;
-  bottom: 8%;
+  left: 8%;
+  right: 8%;
+  bottom: 12%;
   margin: 0;
   text-align: center;
   pointer-events: none;
 }
 
 .caption span {
-  display: inline;
-  background: rgba(10, 8, 7, 0.78);
-  color: white;
-  font-weight: 650;
-  font-size: clamp(16px, 2vw, 28px);
-  line-height: 1.35;
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
-  padding: 0.12em 0.38em;
-  border-radius: 6px;
+  display: inline-block;
+  max-width: 100%;
+  background: transparent;
+  color: #fff;
+  font-family: Arial, Helvetica, "Noto Sans", sans-serif;
+  font-weight: 400;
+  font-size: clamp(12px, 1.35vw, 18px);
+  line-height: 1.25;
+  letter-spacing: 0;
+  padding: 0;
+  border-radius: 0;
   white-space: pre-line;
+  text-shadow:
+    0 0 2px #000,
+    0 0 2px #000,
+    1px 1px 0 #000,
+    -1px -1px 0 #000,
+    1px -1px 0 #000,
+    -1px 1px 0 #000;
 }
 
 .downloads {
