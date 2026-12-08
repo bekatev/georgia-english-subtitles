@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -63,11 +64,15 @@ def _repo_cached(repo: str, names: tuple[str, ...]) -> bool:
     return any(any(folder.rglob(name)) for name in names)
 
 
+GEORGIAN_ASR = "BuzzASR/georgian"
+_georgian_asr = None
+
+
 def model_cached(model_key: str) -> bool:
     if is_hosted():
         root = DATA / "fw"
         return root.exists() and any(root.rglob("model.bin"))
-    return _repo_cached(MODELS[model_key], ("weights.safetensors", "weights.npz"))
+    return _repo_cached(GEORGIAN_ASR, ("model.safetensors",))
 
 
 def translator_cached() -> bool:
@@ -400,7 +405,7 @@ def repetitive(text: str) -> bool:
 
 
 def clean_text(text: str) -> str:
-    text = text.replace("\n", " ")
+    text = text.replace("\n", " ").replace("\ufffd", " ")
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"\s+([,.!?;:])", r"\1", text)
     return text
@@ -508,8 +513,6 @@ def segments_to_cues(segments: list[dict], line_width: int = 32) -> list[dict]:
         no_speech = float(segment.get("no_speech_prob") or 0)
         logprob = float(segment.get("avg_logprob") or 0)
         if no_speech > 0.6 and logprob < -1.0:
-            continue
-        if float(segment.get("compression_ratio") or 0) > 2.4:
             continue
         start = float(segment.get("start") or 0)
         end = float(segment.get("end") or 0)
@@ -1016,43 +1019,246 @@ def _translate_hosted(lines: list[str], on_progress=None) -> list[str]:
     return result
 
 
+def _collapsed(segment: dict) -> bool:
+    """A window the model repeated instead of hearing. Those stretches get another listen."""
+    text = clean_text(segment.get("text") or "")
+    if not text or not speakable(text):
+        return True
+    if repetitive(text):
+        return True
+    return float(segment.get("compression_ratio") or 0) > 2.4
+
+
+def _listen_piece(transcriber, samples, start: float, end: float, model_key: str) -> list[dict]:
+    import numpy as np
+
+    rate = 16000
+    first = max(0, int(start * rate))
+    last = min(len(samples), int(end * rate))
+    piece = np.ascontiguousarray(samples[first:last])
+    if len(piece) < rate // 2:
+        return []
+    result = transcriber.transcribe(
+        piece,
+        path_or_hf_repo=MODELS[model_key],
+        language="ka",
+        task="transcribe",
+        verbose=None,
+        word_timestamps=False,
+        condition_on_previous_text=True,
+        initial_prompt="ქართული საუბარი.",
+        temperature=(0.0, 0.2, 0.4),
+        fp16=True,
+    )
+    found = []
+    for seg in result.get("segments") or []:
+        text = clean_text(seg.get("text") or "")
+        if not text or not speakable(text):
+            continue
+        found.append(
+            {
+                "start": round(start + float(seg.get("start") or 0), 3),
+                "end": round(min(end, start + float(seg.get("end") or 0)), 3),
+                "text": text,
+                "no_speech_prob": float(seg.get("no_speech_prob") or 0),
+                "avg_logprob": float(seg.get("avg_logprob") or 0),
+                "compression_ratio": float(seg.get("compression_ratio") or 0),
+            }
+        )
+    return found
+
+
+def _listen_slices(transcriber, samples, start: float, end: float, step: float, model_key: str) -> list[dict]:
+    found = []
+    cursor = start
+    while cursor < end - 0.4:
+        stop = min(end, cursor + step)
+        found.extend(_listen_piece(transcriber, samples, cursor, stop, model_key))
+        cursor = stop
+    return found
+
+
+def _recover_segments(transcriber, wav_path: Path, segments: list[dict], model_key: str) -> list[dict]:
+    """Re-hear windows that looped, in short slices, so that speech is not dropped."""
+    samples = _wav_samples(wav_path)
+    duration = len(samples) / 16000.0
+    ordered = sorted(segments, key=lambda seg: float(seg.get("start") or 0))
+    rebuilt: list[dict] = []
+    covered: list[tuple[float, float]] = []
+    for seg in ordered:
+        start = float(seg.get("start") or 0)
+        end = float(seg.get("end") or start)
+        if end <= start or not _collapsed(seg):
+            rebuilt.append(seg)
+            continue
+        covered.append((start, end))
+        pieces = _listen_slices(transcriber, samples, start, end, 8.0, model_key)
+        for piece in pieces:
+            if _collapsed(piece):
+                rebuilt.extend(
+                    bit
+                    for bit in _listen_slices(transcriber, samples, piece["start"], piece["end"], 4.0, model_key)
+                    if not _collapsed(bit)
+                )
+            else:
+                rebuilt.append(piece)
+    filled: list[dict] = []
+    cursor = 0.0
+
+    def already(start: float, end: float) -> bool:
+        return any(span_start <= start + 0.5 and span_end >= end - 0.5 for span_start, span_end in covered)
+
+    for seg in rebuilt:
+        start = float(seg.get("start") or 0)
+        if start - cursor > 8 and not already(cursor, start):
+            filled.extend(
+                bit
+                for bit in _listen_slices(transcriber, samples, cursor, start, 8.0, model_key)
+                if not _collapsed(bit)
+            )
+        filled.append(seg)
+        cursor = max(cursor, float(seg.get("end") or start))
+    if duration - cursor > 8 and not already(cursor, duration):
+        filled.extend(
+            bit
+            for bit in _listen_slices(transcriber, samples, cursor, duration, 8.0, model_key)
+            if not _collapsed(bit)
+        )
+    return filled
+
+
+def _phrase_pieces(text: str) -> list[str]:
+    text = clean_text(text)
+    if not text:
+        return []
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    pieces: list[str] = []
+    for sentence in sentences:
+        if len(sentence) <= 90:
+            pieces.append(sentence)
+            continue
+        buf = ""
+        for bit in re.split(r"(?<=,)\s+", sentence):
+            if buf and len(buf) + 1 + len(bit) > 90:
+                pieces.append(buf)
+                buf = bit
+            else:
+                buf = (buf + " " + bit).strip()
+        if buf:
+            pieces.append(buf)
+    return [piece for piece in pieces if piece.strip()]
+
+
+def _load_georgian_asr():
+    global _georgian_asr
+    if _georgian_asr is not None:
+        return _georgian_asr
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    dtype = torch.float16 if device == "mps" else torch.float32
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(GEORGIAN_ASR, dtype=dtype, low_cpu_mem_usage=True)
+    config = model.generation_config
+    config.no_timestamps_token_id = 51972
+    config.lang_to_id = {"<|ka|>": 51937}
+    config.task_to_id = {"transcribe": 51968, "translate": 51967}
+    config.is_multilingual = True
+    model.to(device)
+    model.eval()
+    processor = AutoProcessor.from_pretrained(GEORGIAN_ASR)
+    _georgian_asr = (model, processor, device, dtype, torch)
+    return _georgian_asr
+
+
+def _hear_georgian(wav_path: Path, on_progress) -> list[dict]:
+    """Georgian speech model, in short slices so a bad stretch cannot erase the rest."""
+    import numpy as np
+
+    model, processor, device, dtype, torch = _load_georgian_asr()
+    samples = _wav_samples(wav_path)
+    rate = 16000
+    duration = len(samples) / rate
+    step = 15.0
+    segments: list[dict] = []
+    cursor = 0.0
+    while cursor < duration - 0.3:
+        stop = min(duration, cursor + step)
+        clip = np.ascontiguousarray(samples[int(cursor * rate) : int(stop * rate)])
+        features = processor(clip, sampling_rate=rate, return_tensors="pt").input_features
+        features = features.to(device, dtype=dtype)
+        with torch.no_grad():
+            ids = model.generate(
+                features,
+                language="ka",
+                task="transcribe",
+                num_beams=1,
+                no_repeat_ngram_size=3,
+                repetition_penalty=1.2,
+            )
+        text = processor.batch_decode(ids, skip_special_tokens=True)[0]
+        text = clean_text(text)
+        pieces = [] if not text or repetitive(text) or not speakable(text) else _phrase_pieces(text)
+        if pieces:
+            weights = [max(len(piece), 1) for piece in pieces]
+            total = float(sum(weights))
+            span = stop - cursor
+            mark = cursor
+            for piece, weight in zip(pieces, weights):
+                piece_end = mark + span * (weight / total)
+                segments.append(
+                    {
+                        "start": round(mark, 3),
+                        "end": round(piece_end, 3),
+                        "text": piece,
+                        "no_speech_prob": 0.0,
+                        "avg_logprob": 0.0,
+                        "compression_ratio": 1.0,
+                    }
+                )
+                mark = piece_end
+        cursor = stop
+        if on_progress and duration:
+            on_progress(max(0.0, min(1.0, cursor / duration)))
+    return segments
+
+
 def transcribe_georgian(wav_path: Path, model_key: str, on_progress) -> dict:
     if is_hosted():
         return _transcribe_hosted(wav_path, on_progress)
-    if model_key not in MODELS:
-        raise PipelineError("The speech model is not available.")
     free = shutil.disk_usage(DATA).free
-    if not model_cached(model_key) and free < 5 * 1024**3:
-        raise PipelineError("The speech model needs about 5 GB free the first time it is downloaded.")
+    if not model_cached(model_key) and free < 4 * 1024**3:
+        raise PipelineError("The Georgian speech model needs about 4 GB free the first time it is downloaded.")
+    return {"segments": _hear_georgian(wav_path, on_progress), "language": "ka"}
 
-    import importlib
 
-    transcriber = importlib.import_module("mlx_whisper.transcribe")
+def _google_lines(lines: list[str]) -> list[str]:
+    """Literal Georgian-to-English. One line in, one line out."""
+    import json
+    import urllib.parse
+    import urllib.request
 
-    def factory(*args, **kwargs):
-        kwargs["on_progress"] = on_progress
-        return _ProgressBar(*args, **kwargs)
-
-    with _model_patch_lock:
-        original = transcriber.tqdm.tqdm
-        transcriber.tqdm.tqdm = factory
-        try:
-            result = transcriber.transcribe(
-                str(wav_path),
-                path_or_hf_repo=MODELS[model_key],
-                language="ka",
-                task="transcribe",
-                verbose=False,
-                word_timestamps=False,
-                condition_on_previous_text=False,
-                initial_prompt="ქართული საუბარი.",
-                temperature=(0.0,),
-                fp16=True,
-            )
-        finally:
-            transcriber.tqdm.tqdm = original
-            _release_speech_model(transcriber)
-    return result
+    english: list[str] = []
+    for line in lines:
+        text = (line or "").strip()
+        if not text:
+            english.append("")
+            continue
+        query = urllib.parse.urlencode({"client": "gtx", "sl": "ka", "tl": "en", "dt": "t", "q": text})
+        request = urllib.request.Request(
+            "https://translate.googleapis.com/translate_a/single?" + query,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.load(response)
+        parts = payload[0] if isinstance(payload, list) and payload else []
+        translated = "".join(part[0] for part in parts if part and part[0])
+        if not translated.strip():
+            raise PipelineError("The translation came back empty.")
+        english.append(tidy_english(translated))
+    if len(english) != len(lines):
+        raise PipelineError("The English translation came back incomplete.")
+    return english
 
 
 def translate_lines(lines: list[str], on_progress=None) -> list[str]:
@@ -1062,6 +1268,13 @@ def translate_lines(lines: list[str], on_progress=None) -> list[str]:
         return []
     if is_hosted():
         return _translate_hosted(lines, on_progress)
+    try:
+        english = _google_lines(lines)
+        if on_progress:
+            on_progress(1.0)
+        return english
+    except Exception as exc:
+        logging.getLogger("pipeline").warning("online translation failed, using the local model: %s", exc)
     free = shutil.disk_usage(DATA).free
     if not translator_cached() and free < 4 * 1024**3:
         raise PipelineError("The translation model needs about 4 GB free the first time it is downloaded.")
