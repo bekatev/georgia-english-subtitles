@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Targmani — English subtitles for Georgian video</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%238d2c28'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34' fill='%23f6f1e8' font-family='Georgia'%3Eთ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/styles.css?v=4">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/">
+      <span class="mark" aria-hidden="true">თ</span>
+      <span>
+        <strong>Targmani</strong>
+        <em class="geo">ქართული → English</em>
+      </span>
+    </a>
+  </header>
+
+  <main>
+    <section id="compose" class="screen">
+      <p class="eyebrow">Georgian video, English subtitles</p>
+      <h1>It listens, then it writes the lines.</h1>
+      <p class="lede">Drop in a video or paste a link. Targmani makes the transcript itself and turns the speech into English subtitles. You can fix any line before it is burned into the picture.</p>
+
+      <form id="compose-form" class="panel">
+        <label id="drop" class="drop" for="file">
+          <input id="file" name="file" type="file" accept="video/*,audio/*,.mkv,.mov,.mp4,.webm,.m4v,.avi,.mp3,.wav,.m4a,.ogg,.opus">
+          <span class="drop-kicker">Video or audio</span>
+          <span class="drop-title" id="drop-title">Drop a file here</span>
+          <span class="drop-note" id="drop-note">or click to choose one from this Mac</span>
+        </label>
+        <div class="or"><span>or</span></div>
+        <label class="url-field">
+          <span>Link</span>
+          <input id="url" name="url" type="url" inputmode="url" placeholder="https://…" autocomplete="off">
+        </label>
+
+        <p id="form-error" class="banner" hidden></p>
+        <div class="actions">
+          <button id="start" class="primary" type="submit">Make English subtitles</button>
+          <p class="fine">The first video downloads the models, about 6 GB, and keeps them on this Mac. Nothing is sent to a subtitle service.</p>
+        </div>
+      </form>
+
+      <section id="recent-wrap" class="recent" hidden>
+        <h2>Recent</h2>
+        <ul id="recent"></ul>
+      </section>
+    </section>
+
+    <section id="work" class="screen" hidden>
+      <div class="work-head">
+        <a class="back" href="#/">New video</a>
+        <h1 id="work-title">Working</h1>
+        <p id="work-stage" aria-live="polite"></p>
+      </div>
+
+      <div id="progress-block" class="progress-block">
+        <div class="bar" id="bar"><span id="bar-fill"></span></div>
+        <ol class="steps" id="steps">
+          <li>Get the video</li>
+          <li>Translate the speech</li>
+          <li>Review the lines</li>
+        </ol>
+      </div>
+
+      <p id="work-error" class="banner" hidden></p>
+      <div id="error-actions" class="actions" hidden>
+        <button id="retry" class="primary" type="button">Try again</button>
+      </div>
+
+      <div id="review" class="review" hidden>
+        <div class="stage-col">
+          <div class="stage">
+            <video id="player" controls playsinline></video>
+            <p id="no-preview" class="no-preview" hidden>This format may not preview here. Baking still produces a video that plays anywhere.</p>
+            <div id="caption" class="caption"></div>
+          </div>
+          <div class="downloads">
+            <button id="bake" class="primary" type="button">Bake subtitles into the video</button>
+            <a id="srt" class="quiet" href="#">Download subtitles</a>
+          </div>
+          <p id="save-state" class="fine"></p>
+        </div>
+        <div class="cues-col">
+          <div class="cues-head">
+            <h2>English lines</h2>
+            <button id="add-cue" class="quiet" type="button">Add a line</button>
+          </div>
+          <p class="cue-help">Click a time to jump there. Empty lines are left out of the file.</p>
+          <div id="cues"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script src="/assets/app.js?v=4"></script>
+</body>
+</html>

@@ -1,0 +1,465 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  file: null,
+  job: null,
+  cues: [],
+  cueJob: "",
+  dirty: false,
+  saveTimer: 0,
+  pollTimer: 0,
+  saving: null,
+};
+
+function clock(seconds) {
+  seconds = Math.max(0, seconds || 0);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const secs = seconds % 60;
+  const tail = secs.toFixed(1).padStart(4, "0");
+  if (hours) return `${hours}:${String(minutes).padStart(2, "0")}:${tail}`;
+  return `${minutes}:${tail}`;
+}
+
+function parseClock(value) {
+  const match = String(value).trim().match(/^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$|^(\d+(?:\.\d+)?)$/);
+  if (!match) return null;
+  if (match[4] != null) return Number(match[4]);
+  const hours = match[1] ? Number(match[1]) : 0;
+  return hours * 3600 + Number(match[2]) * 60 + Number(match[3]);
+}
+
+async function api(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+
+function showCompose() {
+  stopPoll();
+  $("compose").hidden = false;
+  $("work").hidden = true;
+  loadRecent();
+}
+
+function showWork() {
+  $("compose").hidden = true;
+  $("work").hidden = false;
+}
+
+function setBanner(node, message) {
+  node.hidden = !message;
+  node.textContent = message || "";
+}
+
+function selectedModel() {
+  const picked = document.querySelector('input[name="model"]:checked');
+  return picked ? picked.value : "accurate";
+}
+
+function describeFile(file) {
+  if (!file) {
+    $("drop-title").textContent = "Drop a file here";
+    $("drop-note").textContent = "or click to choose one from this Mac";
+    return;
+  }
+  const mb = file.size / (1024 * 1024);
+  $("drop-title").textContent = file.name;
+  $("drop-note").textContent = `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB · click to change`;
+}
+
+async function loadRecent() {
+  try {
+    const jobs = await api("/api/jobs");
+    const wrap = $("recent-wrap");
+    const list = $("recent");
+    list.replaceChildren();
+    if (!jobs.length) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    for (const job of jobs) {
+      const item = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = `#/job/${job.id}`;
+      const name = document.createElement("span");
+      name.textContent = job.title || "Untitled video";
+      const meta = document.createElement("small");
+      meta.textContent = statusLabel(job);
+      link.append(name, meta);
+      item.append(link);
+      list.append(item);
+    }
+  } catch {
+    $("recent-wrap").hidden = true;
+  }
+}
+
+function statusLabel(job) {
+  if (job.status === "done" && job.burned) return "Subtitled video ready";
+  if (job.status === "review" || job.status === "done") return "Lines ready to review";
+  if (job.status === "error") return "Needs another try";
+  if (job.status === "rendering") return "Baking subtitles";
+  return "In progress";
+}
+
+function stopPoll() {
+  clearTimeout(state.pollTimer);
+}
+
+function watch(id) {
+  stopPoll();
+  if (!state.job || state.job.id !== id) {
+    state.cueJob = "";
+    state.cues = [];
+  }
+  const tick = async () => {
+    if (!location.hash.endsWith(id)) return;
+    try {
+      const job = await api(`/api/jobs/${id}`);
+      renderJob(job);
+      if (job.status === "queued" || job.status === "running" || job.status === "rendering") {
+        state.pollTimer = setTimeout(tick, 700);
+      }
+    } catch (error) {
+      setBanner($("work-error"), error.message);
+      state.pollTimer = setTimeout(tick, 1600);
+    }
+  };
+  tick();
+}
+
+function baking(job) {
+  return job.status === "rendering" || (job.status === "queued" && state.cues.length > 0 && state.cueJob === job.id);
+}
+
+function renderJob(job) {
+  showWork();
+  state.job = job;
+  $("work-title").textContent = job.title || "Untitled video";
+  $("work-stage").textContent = job.stage || "";
+  setBanner($("work-error"), job.error);
+
+  const fresh = !job.cues || job.cues.length === 0;
+  const showReview = !fresh && job.status !== "error";
+  $("progress-block").hidden = showReview;
+  $("review").hidden = !showReview;
+  $("error-actions").hidden = !(job.status === "error" && job.can_retry);
+
+  if (!showReview) {
+    if (job.status === "error" || job.status === "review") state.cueJob = "";
+    const fill = $("bar-fill");
+    const bar = $("bar");
+    const downloading = /download/i.test(job.stage || "") && (job.progress || 0) < 0.22;
+    bar.classList.toggle("indeterminate", downloading);
+    fill.style.width = downloading ? "" : `${Math.round((job.progress || 0) * 100)}%`;
+    const steps = [...$("steps").children];
+    const active = (job.progress || 0) < 0.18 ? 0 : 1;
+    steps.forEach((step, index) => {
+      step.classList.toggle("now", index === active && job.status !== "error");
+      step.classList.toggle("did", index < active && job.status !== "error");
+    });
+    return;
+  }
+
+  if (state.cueJob !== job.id) {
+    state.cues = job.cues.map((cue) => ({ ...cue }));
+    state.cueJob = job.id;
+    state.dirty = false;
+    buildCues();
+    attachPlayer(job);
+  }
+  updateBake();
+}
+
+function attachPlayer(job) {
+  const video = $("player");
+  const note = $("no-preview");
+  $("caption").replaceChildren();
+  if (job.can_preview) {
+    video.hidden = false;
+    note.hidden = true;
+    const next = `/api/jobs/${job.id}/media`;
+    if (video.getAttribute("src") !== next) {
+      video.src = next;
+    }
+  } else {
+    video.hidden = true;
+    video.removeAttribute("src");
+    note.hidden = false;
+  }
+}
+
+function buildCues() {
+  const list = $("cues");
+  list.replaceChildren();
+  state.cues.forEach((cue, index) => list.append(cueNode(cue, index)));
+}
+
+function cueNode(cue, index) {
+  const row = document.createElement("article");
+  row.className = "cue";
+
+  const times = document.createElement("div");
+  times.className = "cue-times";
+  times.append(timeField(cue, index, "start"), timeField(cue, index, "end"));
+
+  const text = document.createElement("textarea");
+  text.value = cue.text || "";
+  text.rows = 2;
+  text.setAttribute("aria-label", `Subtitle ${index + 1}`);
+  text.addEventListener("input", () => {
+    state.cues[index].text = text.value;
+    fit(text);
+    paintCaption();
+    markDirty();
+  });
+
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "remove";
+  remove.textContent = "Remove";
+  remove.addEventListener("click", () => {
+    state.cues.splice(index, 1);
+    buildCues();
+    paintCaption();
+    markDirty();
+  });
+
+  row.append(times, text, remove);
+  requestAnimationFrame(() => fit(text));
+  return row;
+}
+
+function timeField(cue, index, field) {
+  const input = document.createElement("input");
+  input.className = "time";
+  input.value = clock(cue[field]);
+  input.setAttribute("aria-label", field === "start" ? "Start time" : "End time");
+  input.addEventListener("change", () => {
+    const parsed = parseClock(input.value);
+    if (parsed == null || Number.isNaN(parsed)) {
+      input.classList.add("bad");
+      input.value = clock(state.cues[index][field]);
+      return;
+    }
+    input.classList.remove("bad");
+    state.cues[index][field] = parsed;
+    input.value = clock(parsed);
+    markDirty();
+  });
+  const jump = () => {
+    const video = $("player");
+    if (!video || video.hidden) return;
+    const start = Number(state.cues[index].start) || 0;
+    if (Math.abs(video.currentTime - start) > 0.05) video.currentTime = start;
+  };
+  input.addEventListener("focus", jump);
+  input.addEventListener("click", jump);
+  return input;
+}
+
+function fit(textarea) {
+  textarea.style.height = "auto";
+  textarea.style.height = `${textarea.scrollHeight}px`;
+}
+
+function markDirty() {
+  state.dirty = true;
+  $("save-state").textContent = "Saving…";
+  updateBake();
+  clearTimeout(state.saveTimer);
+  state.saveTimer = setTimeout(() => saveCues().catch((error) => {
+    $("save-state").textContent = error.message;
+  }), 450);
+}
+
+async function saveCues() {
+  if (!state.job) return;
+  const payload = state.cues.map((cue) => ({ ...cue }));
+  const run = api(`/api/jobs/${state.job.id}/cues`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cues: payload }),
+  });
+  state.saving = run;
+  const job = await run;
+  if (state.saving !== run) return;
+  state.job.cues_hash = job.cues_hash;
+  state.job.burned = job.burned;
+  state.job.status = job.status;
+  state.dirty = false;
+  $("save-state").textContent = "Edits saved on this Mac";
+  updateBake();
+}
+
+function updateBake() {
+  const job = state.job;
+  const button = $("bake");
+  if (!job) return;
+  if (baking(job)) {
+    button.disabled = true;
+    button.textContent = "Baking the video…";
+    return;
+  }
+  button.disabled = false;
+  button.textContent = job.burned && !state.dirty ? "Download video" : "Bake subtitles into the video";
+  const locked = baking(job);
+  $("add-cue").disabled = locked;
+  document.querySelectorAll("#cues textarea, #cues .time, #cues .remove").forEach((node) => {
+    node.disabled = locked;
+  });
+}
+
+async function bake() {
+  const job = state.job;
+  if (!job) return;
+  if (job.burned && !state.dirty) {
+    window.location.href = `/api/jobs/${job.id}/video.mp4`;
+    return;
+  }
+  clearTimeout(state.saveTimer);
+  try {
+    await saveCues();
+    $("bake").disabled = true;
+    await api(`/api/jobs/${job.id}/render`, { method: "POST" });
+    watch(job.id);
+  } catch (error) {
+    setBanner($("work-error"), error.message);
+    updateBake();
+  }
+}
+
+function paintCaption() {
+  const video = $("player");
+  const caption = $("caption");
+  caption.replaceChildren();
+  if (!video || video.hidden) return;
+  const time = video.currentTime || 0;
+  const cue = state.cues.find((item) => item.text.trim() && time >= item.start && time < item.end);
+  if (!cue) return;
+  const span = document.createElement("span");
+  span.textContent = cue.text;
+  caption.append(span);
+  document.querySelectorAll(".cue").forEach((row, index) => {
+    const item = state.cues[index];
+    row.classList.toggle("on", Boolean(item && time >= item.start && time < item.end));
+  });
+}
+
+function addCue() {
+  const video = $("player");
+  const start = video && !video.hidden ? video.currentTime || 0 : 0;
+  state.cues.push({ start, end: start + 2.5, text: "" });
+  state.cues.sort((a, b) => a.start - b.start);
+  buildCues();
+  markDirty();
+  const boxes = $("cues").querySelectorAll("textarea");
+  const last = boxes[boxes.length - 1];
+  if (last) last.focus();
+}
+
+async function submitForm(event) {
+  event.preventDefault();
+  setBanner($("form-error"), "");
+  const url = $("url").value.trim();
+  if (!state.file && !url) {
+    setBanner($("form-error"), "Add a video file or a link.");
+    return;
+  }
+  const body = new FormData();
+  if (state.file) body.append("file", state.file);
+  else if (url) body.append("url", url);
+  body.append("model", selectedModel());
+  const button = $("start");
+  button.disabled = true;
+  try {
+    const job = await api("/api/jobs", { method: "POST", body });
+    location.hash = `#/job/${job.id}`;
+  } catch (error) {
+    setBanner($("form-error"), error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function route() {
+  const match = location.hash.match(/^#\/job\/([a-f0-9]{12})$/);
+  if (!match) {
+    state.cueJob = "";
+    showCompose();
+    return;
+  }
+  showWork();
+  watch(match[1]);
+}
+
+$("compose-form").addEventListener("submit", submitForm);
+$("file").addEventListener("change", () => {
+  state.file = $("file").files[0] || null;
+  describeFile(state.file);
+});
+
+const drop = $("drop");
+["dragenter", "dragover"].forEach((name) => {
+  drop.addEventListener(name, (event) => {
+    event.preventDefault();
+    drop.classList.add("over");
+  });
+});
+["dragleave", "drop"].forEach((name) => {
+  drop.addEventListener(name, (event) => {
+    event.preventDefault();
+    drop.classList.remove("over");
+  });
+});
+drop.addEventListener("drop", (event) => {
+  const file = event.dataTransfer.files && event.dataTransfer.files[0];
+  if (!file) return;
+  state.file = file;
+  describeFile(file);
+});
+
+$("player").addEventListener("timeupdate", paintCaption);
+$("bake").addEventListener("click", bake);
+$("add-cue").addEventListener("click", addCue);
+$("srt").addEventListener("click", async (event) => {
+  event.preventDefault();
+  if (!state.job) return;
+  try {
+    clearTimeout(state.saveTimer);
+    await saveCues();
+    window.location.href = `/api/jobs/${state.job.id}/subtitles.srt`;
+  } catch (error) {
+    setBanner($("work-error"), error.message);
+  }
+});
+$("retry").addEventListener("click", async () => {
+  if (!state.job) return;
+  try {
+    state.cueJob = "";
+    await api(`/api/jobs/${state.job.id}/retry`, { method: "POST" });
+    watch(state.job.id);
+  } catch (error) {
+    setBanner($("work-error"), error.message);
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.code !== "Space") return;
+  const tag = event.target && event.target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || event.target.isContentEditable) return;
+  const video = $("player");
+  if (!video || video.hidden || $("review").hidden) return;
+  event.preventDefault();
+  if (video.paused) video.play();
+  else video.pause();
+});
+
+window.addEventListener("hashchange", route);
+api("/api/health").then((health) => {
+  if (!health.ok) setBanner($("form-error"), "ffmpeg is missing, so videos can’t be read yet.");
+}).catch(() => {});
+route();

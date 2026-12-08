@@ -1,0 +1,802 @@
+"""Turn a Georgian video into timed English subtitles.
+
+The speech model translates while it listens, so no transcript is required.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+JOBS = DATA / "jobs"
+HF_HOME = DATA / "hf"
+
+os.environ.setdefault("HF_HOME", str(HF_HOME))
+os.environ.setdefault("HF_HUB_CACHE", str(HF_HOME / "hub"))
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+MODELS = {
+    "fast": "mlx-community/whisper-large-v3-turbo",
+    "accurate": "mlx-community/whisper-large-v3-mlx",
+}
+TRANSLATOR = "facebook/nllb-200-distilled-600M"
+_translator = None
+
+VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpeg", ".mpg", ".wmv", ".ogv", ".ts"}
+AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac"}
+FONTS_DIR = Path("/System/Library/Fonts/Supplemental")
+
+_model_patch_lock = threading.Lock()
+
+
+class PipelineError(Exception):
+    """A problem we can explain in one sentence."""
+
+
+def clock(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def _repo_cached(repo: str, names: tuple[str, ...]) -> bool:
+    folder = HF_HOME / "hub" / ("models--" + repo.replace("/", "--"))
+    if not folder.exists():
+        return False
+    return any(any(folder.rglob(name)) for name in names)
+
+
+def model_cached(model_key: str) -> bool:
+    return _repo_cached(MODELS[model_key], ("weights.safetensors", "weights.npz"))
+
+
+def translator_cached() -> bool:
+    return _repo_cached(TRANSLATOR, ("model.safetensors", "pytorch_model.bin"))
+
+
+def cues_hash(cues: list[dict]) -> str:
+    raw = json.dumps(cues, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _run(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _ffmpeg_message(stderr: str) -> str:
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    for line in reversed(lines):
+        lowered = line.lower()
+        if "error" in lowered or "invalid" in lowered or "no such" in lowered or "failed" in lowered:
+            return line[:280]
+    if lines:
+        return lines[-1][:280]
+    return "ffmpeg could not process this video."
+
+
+def _rotation(video: dict | None) -> int:
+    if not video:
+        return 0
+    angles: list[float] = []
+    for side in video.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                angles.append(float(side["rotation"]))
+            except (TypeError, ValueError):
+                pass
+    tag = (video.get("tags") or {}).get("rotate")
+    if tag is not None:
+        try:
+            angles.append(float(tag))
+        except (TypeError, ValueError):
+            pass
+    if not angles:
+        return 0
+    # Display rotation is the angle needed to stand the picture upright.
+    # ffprobe's side data is often the negative of the display rotation.
+    turned = int(round(-angles[0])) % 360
+    if turned in {0, 90, 180, 270}:
+        return turned
+    return 0
+
+
+def probe(path: Path) -> dict:
+    result = _run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration,format_name:stream=codec_type,codec_name,width,height:stream_side_data=rotation:stream_tags=rotate",
+            "-of",
+            "json",
+            str(path),
+        ]
+    )
+    if result.returncode != 0:
+        raise PipelineError("This file could not be read as video or audio.")
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise PipelineError("This file could not be read as video or audio.") from exc
+    streams = payload.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    duration = 0.0
+    try:
+        duration = float((payload.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    width = int((video or {}).get("width") or 0)
+    height = int((video or {}).get("height") or 0)
+    rotation = _rotation(video)
+    if rotation in {90, 270}:
+        width, height = height, width
+    has_video = video is not None and (video.get("codec_name") or "") not in {"mjpeg", "png", "gif"}
+    return {
+        "duration": duration,
+        "format": (payload.get("format") or {}).get("format_name") or "",
+        "vcodec": (video or {}).get("codec_name"),
+        "acodec": (audio or {}).get("codec_name"),
+        "width": width,
+        "height": height,
+        "rotation": rotation,
+        "has_video": has_video,
+        "has_audio": audio is not None,
+    }
+
+
+def browser_ready(info: dict, path: Path) -> bool:
+    if not info["has_video"]:
+        return False
+    if path.suffix.lower() not in {".mp4", ".m4v", ".mov"}:
+        return False
+    if info["vcodec"] != "h264":
+        return False
+    return info["acodec"] in {None, "aac", "mp3"}
+
+
+def ensure_video(source: Path, dest: Path, info: dict) -> None:
+    """Build a real picture track when the user handed over audio only."""
+    if info["has_video"]:
+        if source != dest:
+            shutil.copy2(source, dest)
+        return
+    if not info["has_audio"]:
+        raise PipelineError("This file has no picture and no audio.")
+    result = _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x141210:s=1280x720:r=8",
+            "-i",
+            str(source),
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-tune",
+            "stillimage",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ]
+    )
+    if result.returncode != 0 or not dest.exists():
+        raise PipelineError(_ffmpeg_message(result.stderr))
+
+
+def extract_audio(source: Path, wav_path: Path) -> None:
+    result = _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(source),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ]
+    )
+    if result.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size < 1000:
+        raise PipelineError("No usable audio was found in this video.")
+
+
+def download_url(url: str, job_dir: Path, on_progress) -> tuple[Path, str]:
+    import yt_dlp
+    from yt_dlp.utils import DownloadError
+
+    download_dir = job_dir / "download"
+    if download_dir.exists():
+        shutil.rmtree(download_dir)
+    download_dir.mkdir(parents=True)
+
+    def hook(event: dict) -> None:
+        if event.get("status") != "downloading":
+            return
+        total = event.get("total_bytes") or event.get("total_bytes_estimate") or 0
+        got = event.get("downloaded_bytes") or 0
+        if total:
+            on_progress(max(0.0, min(1.0, got / total)))
+
+    options = {
+        "format": (
+            "bv*[vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a]/"
+            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+        ),
+        "merge_output_format": "mp4",
+        "outtmpl": str(download_dir / "video.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "restrictfilenames": True,
+        "retries": 3,
+        "progress_hooks": [hook],
+        "socket_timeout": 30,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except DownloadError as exc:
+        message = str(exc).splitlines()[0]
+        message = re.sub(r"^ERROR:\s*", "", message).strip()
+        raise PipelineError(message[:300] or "The link could not be downloaded.") from exc
+
+    title = ((info or {}).get("title") or "video").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{16,}", title):
+        from urllib.parse import urlparse, unquote
+        stem = Path(unquote(urlparse(url).path)).stem
+        title = stem.replace("_", " ").strip() or "video"
+    candidates = [
+        path
+        for path in download_dir.rglob("*")
+        if path.is_file()
+        and path.suffix.lower() in VIDEO_EXTS | AUDIO_EXTS
+        and ".part" not in path.name
+    ]
+    if not candidates:
+        raise PipelineError("The link did not produce a video file.")
+    best = max(candidates, key=lambda path: path.stat().st_size)
+    target = job_dir / f"source{best.suffix.lower()}"
+    if target.exists():
+        target.unlink()
+    best.replace(target)
+    shutil.rmtree(download_dir, ignore_errors=True)
+    return target, title
+
+
+def repetitive(text: str) -> bool:
+    compact = re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
+    if len(compact) < 8:
+        return False
+    if re.search(r"(.)\1{7,}", compact):
+        return True
+    most = max(compact.count(char) for char in set(compact))
+    return most / len(compact) >= 0.4
+
+
+def clean_text(text: str) -> str:
+    text = text.replace("\n", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    return text
+
+
+def wrap_two_lines(text: str, width: int = 42) -> str:
+    words = text.split()
+    if not words:
+        return ""
+    if len(text) <= width:
+        return text
+    best: tuple[int, str, str] | None = None
+    for index in range(1, len(words)):
+        left = " ".join(words[:index])
+        right = " ".join(words[index:])
+        if len(left) <= width and len(right) <= width:
+            score = abs(len(left) - len(right))
+            if best is None or score < best[0]:
+                best = (score, left, right)
+    if best:
+        return f"{best[1]}\n{best[2]}"
+    # Fall back to a hard wrap and keep the overflow on the second line.
+    line: list[str] = []
+    lines: list[str] = []
+    for word in words:
+        trial = " ".join(line + [word])
+        if line and len(trial) > width and len(lines) < 1:
+            lines.append(" ".join(line))
+            line = [word]
+        else:
+            line.append(word)
+    if line:
+        lines.append(" ".join(line))
+    return "\n".join(lines[:2]) if len(lines) <= 2 else "\n".join(lines[:2])
+
+
+def _line_count(words: list[str], width: int) -> int:
+    lines = 1
+    length = 0
+    for word in words:
+        extra = len(word) if length == 0 else len(word) + 1
+        if length and length + extra > width:
+            lines += 1
+            length = len(word)
+        else:
+            length += extra
+    return lines
+
+
+def split_for_subs(text: str, width: int = 42) -> list[str]:
+    """Pack words into cues that fit on two subtitle lines."""
+    words = clean_text(text).split()
+    if not words:
+        return []
+    chunks: list[str] = []
+    current: list[str] = []
+    for word in words:
+        trial = current + [word]
+        if current and _line_count(trial, width) > 2:
+            chunks.append(" ".join(current))
+            current = [word]
+        else:
+            current = trial
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
+def segments_to_cues(segments: list[dict]) -> list[dict]:
+    cues: list[dict] = []
+    for segment in segments:
+        text = clean_text(segment.get("text") or "")
+        if not text or repetitive(text):
+            continue
+        no_speech = float(segment.get("no_speech_prob") or 0)
+        logprob = float(segment.get("avg_logprob") or 0)
+        if no_speech > 0.6 and logprob < -1.0:
+            continue
+        if float(segment.get("compression_ratio") or 0) > 2.4:
+            continue
+        start = float(segment.get("start") or 0)
+        end = float(segment.get("end") or 0)
+        if end <= start:
+            end = start + max(1.2, min(4.0, len(text) / 14))
+        parts = split_for_subs(text)
+        if not parts:
+            continue
+        weights = [max(len(part), 1) for part in parts]
+        total = float(sum(weights))
+        span = end - start
+        cursor = start
+        for part, weight in zip(parts, weights):
+            piece_end = cursor + span * (weight / total)
+            cues.append(
+                {
+                    "start": round(cursor, 3),
+                    "end": round(piece_end, 3),
+                    "text": wrap_two_lines(part),
+                }
+            )
+            cursor = piece_end
+    return polish_cues(cues)
+
+
+def sanitize_cues(cues: list[dict]) -> list[dict]:
+    """Keep hand-edited lines stable. Do not rewrap or merge them."""
+    cleaned: list[dict] = []
+    for cue in cues:
+        if not isinstance(cue, dict):
+            continue
+        try:
+            start = float(cue.get("start"))
+            end = float(cue.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
+            continue
+        start = max(0.0, min(start, 86400.0))
+        end = max(0.0, min(end, 86400.0))
+        if end <= start:
+            end = start + 0.4
+        text = str(cue.get("text") or "").replace("\r", "")
+        if len(text) > 500:
+            text = text[:500]
+        cleaned.append({"start": round(start, 3), "end": round(max(end, start), 3), "text": text})
+        if len(cleaned) >= 5000:
+            break
+    return cleaned
+
+
+def polish_cues(cues: list[dict]) -> list[dict]:
+    cleaned: list[dict] = []
+    for cue in cues:
+        try:
+            start = float(cue.get("start"))
+            end = float(cue.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
+            continue
+        start = max(0.0, min(start, 86400.0))
+        end = max(0.0, min(end, 86400.0))
+        text = str(cue.get("text") or "").replace("\r", "").strip()
+        text = "\n".join(line.strip() for line in text.split("\n") if line.strip())
+        if len(text) > 500:
+            text = text[:500].rstrip()
+        if end <= start:
+            if not text:
+                continue
+            end = start + 1.2
+        if cleaned and text and cleaned[-1]["text"] == text and start - cleaned[-1]["end"] < 1.0:
+            cleaned[-1]["end"] = round(end, 3)
+            continue
+        cleaned.append({"start": round(start, 3), "end": round(end, 3), "text": text})
+        if len(cleaned) >= 5000:
+            break
+
+    merged: list[dict] = []
+    for cue in cleaned:
+        duration = cue["end"] - cue["start"]
+        if (
+            merged
+            and duration < 0.45
+            and cue["text"]
+            and merged[-1]["text"]
+            and len(merged[-1]["text"].replace("\n", " ")) + len(cue["text"]) < 90
+        ):
+            previous = merged[-1]
+            combined = clean_text(previous["text"].replace("\n", " ") + " " + cue["text"].replace("\n", " "))
+            previous["text"] = wrap_two_lines(combined)
+            previous["end"] = cue["end"]
+            continue
+        merged.append(cue)
+
+    for index in range(1, len(merged)):
+        if merged[index]["start"] < merged[index - 1]["end"]:
+            merged[index]["start"] = merged[index - 1]["end"]
+        if merged[index]["end"] <= merged[index]["start"]:
+            merged[index]["end"] = round(merged[index]["start"] + 0.4, 3)
+    return merged
+
+
+def export_cues(cues: list[dict]) -> list[dict]:
+    return [cue for cue in cues if cue.get("text", "").strip()]
+
+
+def _fmt_srt(seconds: float) -> str:
+    milliseconds = max(0, int(round(seconds * 1000)))
+    hours, milliseconds = divmod(milliseconds, 3_600_000)
+    minutes, milliseconds = divmod(milliseconds, 60_000)
+    secs, milliseconds = divmod(milliseconds, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{milliseconds:03d}"
+
+
+def _fmt_ass(seconds: float) -> str:
+    centiseconds = max(0, int(round(seconds * 100)))
+    hours, centiseconds = divmod(centiseconds, 360_000)
+    minutes, centiseconds = divmod(centiseconds, 6_000)
+    secs, centiseconds = divmod(centiseconds, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{centiseconds:02d}"
+
+
+def cues_to_srt(cues: list[dict]) -> str:
+    blocks: list[str] = []
+    for index, cue in enumerate(export_cues(cues), start=1):
+        blocks.append(
+            f"{index}\n{_fmt_srt(cue['start'])} --> {_fmt_srt(cue['end'])}\n{cue['text']}\n"
+        )
+    return "\n".join(blocks).strip() + ("\n" if blocks else "")
+
+
+def write_ass(cues: list[dict], path: Path, width: int, height: int) -> None:
+    width = width or 1280
+    height = height or 720
+    short_side = min(width, height)
+    font_size = max(28, round(short_side / 16))
+    outline = max(2, round(font_size / 16))
+    margin_v = max(36, round(height * 0.07))
+    margin_lr = max(40, round(width * 0.07))
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,{outline},0,2,{margin_lr},{margin_lr},{margin_v},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+    for cue in export_cues(cues):
+        text = cue["text"].replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+        text = text.replace("\n", "\\N")
+        lines.append(
+            f"Dialogue: 0,{_fmt_ass(cue['start'])},{_fmt_ass(cue['end'])},Default,,0,0,0,,{text}\n"
+        )
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+def _parse_ffmpeg_time(value: str) -> float | None:
+    match = re.fullmatch(r"(\d+):(\d+):(\d+(?:\.\d+)?)", value.strip())
+    if not match:
+        return None
+    return int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
+
+
+def _upright_filter(rotation: int) -> str:
+    if rotation == 90:
+        return "transpose=1"
+    if rotation == 270:
+        return "transpose=2"
+    if rotation == 180:
+        return "hflip,vflip"
+    return ""
+
+
+def _drain_pipe(pipe, bucket: list[str]) -> None:
+    bucket.append(pipe.read() if pipe is not None else "")
+
+
+def burn_subtitles(
+    source: Path,
+    ass_path: Path,
+    dest: Path,
+    duration: float,
+    rotation: int,
+    on_progress,
+) -> None:
+    partial = dest.with_suffix(".partial.mp4")
+    if partial.exists():
+        partial.unlink()
+    upright = _upright_filter(rotation)
+    fonts = f":fontsdir={FONTS_DIR}" if FONTS_DIR.exists() else ""
+    video_filter = ",".join(part for part in (upright, f"ass={ass_path.name}{fonts}") if part)
+
+    def command(video_args: list[str], audio_args: list[str]) -> list[str]:
+        return [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-noautorotate",
+            "-i",
+            str(source),
+            "-vf",
+            video_filter,
+            *video_args,
+            *audio_args,
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            str(partial),
+        ]
+
+    attempts = [
+        (["-c:v", "h264_videotoolbox", "-q:v", "60", "-allow_sw", "1", "-pix_fmt", "yuv420p"], ["-c:a", "copy"]),
+        (["-c:v", "h264_videotoolbox", "-q:v", "60", "-allow_sw", "1", "-pix_fmt", "yuv420p"], ["-c:a", "aac", "-b:a", "160k"]),
+        (["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"], ["-c:a", "aac", "-b:a", "160k"]),
+    ]
+    errors: list[str] = []
+    for video_args, audio_args in attempts:
+        if partial.exists():
+            partial.unlink()
+        process = subprocess.Popen(
+            command(video_args, audio_args),
+            cwd=ass_path.parent,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        errors_out: list[str] = []
+        drain = threading.Thread(target=_drain_pipe, args=(process.stderr, errors_out), daemon=True)
+        drain.start()
+        assert process.stdout is not None
+        for line in process.stdout:
+            if line.startswith("out_time="):
+                stamp = _parse_ffmpeg_time(line.split("=", 1)[1])
+                if stamp is not None and duration > 0:
+                    on_progress(max(0.0, min(0.99, stamp / duration)))
+        code = process.wait()
+        drain.join()
+        if code == 0 and partial.exists() and partial.stat().st_size > 0:
+            partial.replace(dest)
+            on_progress(1.0)
+            return
+        errors.append(_ffmpeg_message(errors_out[0] if errors_out else ""))
+    raise PipelineError(errors[-1] if errors else "The subtitled video could not be created.")
+
+
+class _ProgressBar:
+    def __init__(self, iterable=None, total=None, disable=False, unit=None, **kwargs):
+        self.iterable = iterable
+        self.total = total or 0
+        self.n = 0
+        self.disable = disable
+        self.unit = unit
+        self.on_progress = kwargs.get("on_progress")
+
+    def update(self, n=1):
+        self.n += n
+        if self.unit == "frames" and self.total and self.on_progress:
+            self.on_progress(max(0.0, min(1.0, self.n / self.total)))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def __iter__(self):
+        if self.iterable is None:
+            return iter(())
+        for item in self.iterable:
+            yield item
+            self.update(1)
+
+    def close(self):
+        pass
+
+    def set_description(self, desc=None, refresh=True):
+        pass
+
+    def set_postfix(self, *args, **kwargs):
+        pass
+
+    def refresh(self):
+        pass
+
+    def reset(self, total=None):
+        if total is not None:
+            self.total = total
+        self.n = 0
+
+
+def _release_speech_model(transcriber) -> None:
+    import gc
+
+    holder = getattr(transcriber, "ModelHolder", None)
+    if holder is not None:
+        holder.model = None
+        holder.model_path = None
+    gc.collect()
+    try:
+        import mlx.core as mx
+
+        clear = getattr(getattr(mx, "metal", None), "clear_cache", None)
+        if clear:
+            clear()
+    except Exception:
+        pass
+
+
+def transcribe_georgian(wav_path: Path, model_key: str, on_progress) -> dict:
+    if model_key not in MODELS:
+        raise PipelineError("The speech model is not available.")
+    free = shutil.disk_usage(DATA).free
+    if not model_cached(model_key) and free < 5 * 1024**3:
+        raise PipelineError("The speech model needs about 5 GB free the first time it is downloaded.")
+
+    import importlib
+
+    transcriber = importlib.import_module("mlx_whisper.transcribe")
+
+    def factory(*args, **kwargs):
+        kwargs["on_progress"] = on_progress
+        return _ProgressBar(*args, **kwargs)
+
+    with _model_patch_lock:
+        original = transcriber.tqdm.tqdm
+        transcriber.tqdm.tqdm = factory
+        try:
+            result = transcriber.transcribe(
+                str(wav_path),
+                path_or_hf_repo=MODELS[model_key],
+                language="ka",
+                task="transcribe",
+                verbose=False,
+                word_timestamps=False,
+                condition_on_previous_text=False,
+                temperature=(0.0, 0.2, 0.4),
+                fp16=True,
+            )
+        finally:
+            transcriber.tqdm.tqdm = original
+            _release_speech_model(transcriber)
+    return result
+
+
+def translate_lines(lines: list[str], on_progress=None) -> list[str]:
+    """Translate Georgian lines to English. The list length stays the same."""
+    global _translator
+    if not lines:
+        return []
+    free = shutil.disk_usage(DATA).free
+    if not translator_cached() and free < 4 * 1024**3:
+        raise PipelineError("The translation model needs about 4 GB free the first time it is downloaded.")
+
+    if _translator is None:
+        import torch
+        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(TRANSLATOR)
+        model = AutoModelForSeq2SeqLM.from_pretrained(TRANSLATOR)
+        model.eval()
+        _translator = (tokenizer, model, torch)
+
+    tokenizer, model, torch = _translator
+    tokenizer.src_lang = "kat_Geor"
+    english_id = tokenizer.convert_tokens_to_ids("eng_Latn")
+    translated: list[str] = []
+    batch_size = 8
+    total = len(lines)
+    for start in range(0, total, batch_size):
+        chunk = lines[start : start + batch_size]
+        encoded = tokenizer(chunk, return_tensors="pt", padding=True, truncation=True, max_length=200)
+        with torch.no_grad():
+            generated = model.generate(
+                **encoded,
+                forced_bos_token_id=english_id,
+                max_length=220,
+            )
+        decoded = tokenizer.batch_decode(generated, skip_special_tokens=True)
+        for text in decoded:
+            text = re.sub(r"^\s*[-–—]\s*", "", text).strip()
+            translated.append(text)
+        if on_progress:
+            on_progress(min(1.0, (start + len(chunk)) / total))
+    if len(translated) != len(lines):
+        raise PipelineError("The English translation came back incomplete.")
+    return translated
+
+
+def safe_slug(title: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-._")
+    return (slug or "video")[:80]
