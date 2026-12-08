@@ -354,7 +354,6 @@ def recover() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    pipeline.ensure_tools()
     JOBS.mkdir(parents=True, exist_ok=True)
     recover()
     thread = threading.Thread(target=worker, name="subtitles-worker", daemon=True)
@@ -380,11 +379,12 @@ async def unexpected(request, exc: Exception):
 
 @app.get("/api/health")
 def health():
-    pipeline.ensure_tools()
+    hosted = pipeline.is_hosted()
+    ready = hosted or bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
     return {
-        "ok": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
-        "ffmpeg": bool(shutil.which("ffmpeg")),
-        "hosted": pipeline.is_hosted(),
+        "ok": ready,
+        "ffmpeg": ready,
+        "hosted": hosted,
     }
 
 

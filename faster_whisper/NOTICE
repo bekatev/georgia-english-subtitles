@@ -1,0 +1,6 @@
+The files in this folder come from faster-whisper (MIT License).
+Copyright (c) 2022, SYSTRAN
+https://github.com/SYSTRAN/faster-whisper
+
+The audio decoder was changed so the hosted site does not need PyAV.
+ffmpeg prepares 16 kHz audio before transcription.

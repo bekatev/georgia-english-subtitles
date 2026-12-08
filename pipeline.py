@@ -77,16 +77,45 @@ def translator_cached() -> bool:
 
 
 def ensure_tools() -> None:
-    """Put a bundled ffmpeg on PATH when the host does not have one."""
+    """Download a static ffmpeg when the host does not have one."""
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         return
     if not is_hosted():
         return
-    import static_ffmpeg
+    import platform
+    import tarfile
+    import urllib.request
 
     cache = DATA / "ffmpeg"
     cache.mkdir(parents=True, exist_ok=True)
-    static_ffmpeg.add_paths(download_dir=str(cache))
+    binary = cache / "ffmpeg"
+    probe = cache / "ffprobe"
+    if not (binary.exists() and probe.exists()):
+        machine = platform.machine().lower()
+        arch = "arm64" if machine in {"aarch64", "arm64"} else "amd64"
+        url = f"https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz"
+        archive = cache / "ffmpeg.tar.xz"
+        try:
+            urllib.request.urlretrieve(url, archive)
+            with tarfile.open(archive) as bundle:
+                for member in bundle.getmembers():
+                    name = Path(member.name).name
+                    if name not in {"ffmpeg", "ffprobe"} or not member.isfile():
+                        continue
+                    extracted = bundle.extractfile(member)
+                    if extracted is None:
+                        continue
+                    target = cache / name
+                    target.write_bytes(extracted.read())
+                    target.chmod(0o755)
+        except Exception as exc:
+            raise PipelineError("The video tools could not be downloaded. Try again in a moment.") from exc
+        finally:
+            if archive.exists():
+                archive.unlink()
+    if not (binary.exists() and probe.exists()):
+        raise PipelineError("The video tools could not be downloaded. Try again in a moment.")
+    os.environ["PATH"] = str(cache) + os.pathsep + os.environ.get("PATH", "")
 
 
 def subtitle_fonts() -> Path | None:
@@ -814,7 +843,7 @@ def _transcribe_hosted(wav_path: Path, on_progress) -> dict:
             samples,
             language="ka",
             task="transcribe",
-            vad_filter=True,
+            vad_filter=False,
             beam_size=1,
             condition_on_previous_text=False,
         )

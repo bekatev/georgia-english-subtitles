@@ -2,6 +2,9 @@ fastapi
 uvicorn
 python-multipart
 yt-dlp
-faster-whisper
+ctranslate2
+tokenizers
+huggingface_hub
+numpy
+tqdm
 deep-translator
-static-ffmpeg
